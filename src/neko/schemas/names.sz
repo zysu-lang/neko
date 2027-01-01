@@ -1,0 +1,61 @@
+# shop.Page([shop.User]) is Page_User. Types that would get the same name include their modules.
+mod Names do
+  pub fn short(fulls: [String]) :: %{String => String} do
+    let shorts = List.map(fulls, fn full -> joined(full, false) end)
+    let names = List.map(List.zip(fulls, shorts), fn pair ->
+      let {full, short} = pair
+      let same = List.filter(shorts, fn other -> other == short end)
+
+      if (List.length(same) == 1), do: short, else: joined(full, true)
+    end)
+
+    Map.from_pairs(List.zip(fulls, distinct(names)))
+  end
+
+  pub fn distinct(names: [String]) :: [String], do: numbered(names, [])
+
+  fn numbered(names: [String], sink found: [String]) :: [String] do
+    case names do
+      [] -> List.reverse(found)
+      [name | rest] -> numbered(rest, [free(name, found, 1) | found])
+    end
+  end
+
+  fn free(name: String, found: [String], at: Int) :: String do
+    let tried = if (at == 1), do: name, else: "#{name}_#{at}"
+
+    if (List.member?(found, tried)), do: free(name, found, at + 1), else: tried
+  end
+
+  fn joined(full: String, whole: Bool) :: String do
+    let words = List.map(words(full, 0, 0), fn word ->
+      if (whole), do: String.replace(word, ".", "_"), else: last(word)
+    end)
+
+    String.join(words, "_")
+  end
+
+  fn last(word: String) :: String do
+    case List.reverse(String.split(word, ".")) do
+      [name | _] -> name
+      [] -> word
+    end
+  end
+
+  fn words(text: String, start: Int, at: Int) :: [String] do
+    let ended = at == String.byte_size(text)
+    let inside = not ended and part?(String.byte_at(text, at))
+    let found = if (at > start), do: [String.slice(text, start, at - start)], else: []
+
+    cond do
+      ended -> found
+      inside -> words(text, start, at + 1)
+      true -> found ++ words(text, at + 1, at + 1)
+    end
+  end
+
+  fn part?(byte: Int) :: Bool do
+    (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95 or
+      byte == 46
+  end
+end

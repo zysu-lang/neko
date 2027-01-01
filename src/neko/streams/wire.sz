@@ -1,0 +1,25 @@
+from std.net.websocket import { WebSocket }
+
+mod Wire do
+  pub type Words = {:text, String} | {:octets, Binary}
+
+  pub struct
+    write: (Words) -> Result(:ok, WebSocket.SendError),
+    next: () -> :ok,
+    close: (Int, String) -> :ok,
+    subprotocol: String = ""
+
+  pub fn of(socket: WebSocket) :: Wire do
+    %Wire{
+      write: fn words ->
+        case words do
+          {:text, text} -> WebSocket.send_text(socket, text)
+          {:octets, octets} -> WebSocket.send_binary(socket, octets)
+        end
+      end,
+      next: fn -> WebSocket.next(socket) end,
+      close: fn code, reason -> WebSocket.close(socket, code: code, reason: reason) end,
+      subprotocol: copy socket.subprotocol
+    }
+  end
+end

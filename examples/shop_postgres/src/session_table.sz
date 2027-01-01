@@ -1,0 +1,85 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+from neko.sessions import { KeptSession, SessionStore }
+
+# The sessions, in the table of tables.sql.
+mod SessionTable do
+  pub struct db: Zypg
+
+  # The text of an error goes to the log.
+  pub fn told(done: Result(Int, Zypg.Failure)) :: Result(:ok, String) do
+    case done do
+      {:ok, _} -> {:ok, :ok}
+      {:error, why} -> {:error, Zypg.show(why)}
+    end
+  end
+end
+
+mod AddSession do
+  @Zypg.query("insert into sessions (id, who, begun_at, seen_at) values (:id, :who, :begun_at, :seen_at)")
+  pub struct
+    id: String,
+    who: String,
+    begun_at: Int,
+    seen_at: Int
+  derive Encode
+end
+
+mod FindSession do
+  @Zypg.query("select id, who, begun_at, seen_at from sessions where id = :id")
+  pub struct id: String
+  derive Encode
+end
+
+mod SeeSession do
+  @Zypg.query("update sessions set seen_at = :at where id = :id")
+  pub struct
+    id: String,
+    at: Int
+  derive Encode
+end
+
+mod RemoveSession do
+  @Zypg.query("delete from sessions where id = :id")
+  pub struct id: String
+  derive Encode
+end
+
+mod RemoveSessionsOf do
+  @Zypg.query("delete from sessions where who = :who")
+  pub struct who: String
+  derive Encode
+end
+
+mod RemoveOldSessions do
+  @Zypg.query("delete from sessions where begun_at < :begun or seen_at < :seen")
+  pub struct
+    begun: Int,
+    seen: Int
+  derive Encode
+end
+
+impl SessionStore, for: SessionTable do
+  pub fn add(store, session) do
+    let %KeptSession{id: id, who: who, begun_at: begun_at, seen_at: seen_at} = session
+
+    SessionTable.told(Zypg.execute(store.db, %AddSession{id: id, who: who, begun_at: begun_at, seen_at: seen_at}))
+  end
+
+  pub fn find(store, id) do
+    case Zypg.query_optional(store.db, KeptSession, %FindSession{id: id}) do
+      {:ok, found} -> {:ok, found}
+      {:error, why} -> {:error, Zypg.show(why)}
+    end
+  end
+
+  pub fn seen(store, id, at), do: SessionTable.told(Zypg.execute(store.db, %SeeSession{id: id, at: at}))
+
+  pub fn remove(store, id), do: SessionTable.told(Zypg.execute(store.db, %RemoveSession{id: id}))
+
+  pub fn remove_all(store, who), do: SessionTable.told(Zypg.execute(store.db, %RemoveSessionsOf{who: who}))
+
+  pub fn remove_old(store, begun_before, seen_before) do
+    SessionTable.told(Zypg.execute(store.db, %RemoveOldSessions{begun: begun_before, seen: seen_before}))
+  end
+end

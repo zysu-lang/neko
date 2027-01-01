@@ -1,0 +1,8 @@
+from std.codec import { Encode }
+
+mod Said do
+  pub struct
+    who: String,
+    words: String
+  derive Encode
+end

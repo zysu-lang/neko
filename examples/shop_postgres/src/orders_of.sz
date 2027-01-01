@@ -1,0 +1,8 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+
+mod OrdersOf do
+  @Zypg.query("select owner, item, count from orders where owner = :owner order by id")
+  pub struct owner: Int
+  derive Encode
+end

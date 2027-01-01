@@ -1,0 +1,275 @@
+from otel import { Fallen }
+from neko.files import { Folder }
+from neko.watching import { Passed }
+from neko.routing import { Problem, Route }
+from std.os.Processes import { ExitReason }
+from neko import { Inside, Request, Response }
+from neko.streams import { Later, Parts, Talk }
+from std.os import { Clock, Mailbox, Processes }
+from neko.bodies import { BodySource, KeptBody, SentForm }
+
+# Runs each route in a process of its own, so that a failure or a slow route is only an answer. The connection process
+# reads the body when the route asks.
+mod Runner do
+  type Message =
+    | {:body, Pid(Inside.Body)}
+    | {:form, Pid(SentForm.Read)}
+    | {:later, Later}
+    | {:holds, Inside.CutTeller}
+    | {:head, Response.Raw}
+    | {:part, Binary, Bool, Pid(:ok)}
+    | {:done, Response.Raw}
+    | {:ended, ExitReason, {String, String}}
+
+  struct Run(source) do
+    held: Mailbox(Message)
+    child: AnyPid
+    name: String
+    content_type: String
+    head: [Response.Raw] = []
+    run_ms: Int
+    limits: Limits
+    deadline: Int
+    body_bytes: Int
+    form: SentForm?
+    holds: [Inside.CutTeller] = []
+    headers: [{String, String}]
+    kept: KeptBody.Kept(source)
+  end
+
+  pub fn answer(
+    route: Route,
+    request: Request,
+    limits: Limits,
+    kept: KeptBody.Kept(s)
+  ) :: {Response.Raw, KeptBody.Kept(s)} when s: BodySource do
+    let held: Mailbox(Message) = Mailbox.open()
+    let box = Mailbox.pid(held)
+    let child = started(route, request, box, limits.tells)
+    let run = %Run{
+      held: held,
+      child: child,
+      name: Route.owner(route),
+      content_type: Route.content_type(route),
+      run_ms: limits.run_ms,
+      limits: limits,
+      deadline: Clock.now_ms() + limits.run_ms,
+      body_bytes: limits.body_bytes,
+      form: SentForm.of(route, limits),
+      headers: request.headers,
+      kept: kept
+    }
+    let answered = waited(run)
+
+    Mailbox.close(held)
+    answered
+  end
+
+  fn started(route: Route, request: Request, box: Pid(Message), tells: Bool) :: AnyPid do
+    let run = route.run
+    let name = "#{route.method} #{route.path}"
+    let work = if (tells), do: fn given: Request -> Fallen.told(name, fn -> run(given) end) end, else: run
+    let inside = %Inside{
+      Inside.of(request) | read_body: fn -> asked(box, fn answer: Pid(Inside.Body) -> {:body, answer} end) end,
+      read_form: fn -> asked(box, fn answer: Pid(SentForm.Read) -> {:form, answer} end) end,
+      open: fn later -> Processes.post(box, {:later, later}) end,
+      holds: fn tell -> Processes.post(box, {:holds, tell}) end,
+      begin: fn head -> Processes.post(box, {:head, head}) end,
+      write: fn bytes, awaited -> asked(box, fn answer: Pid(:ok) -> {:part, bytes, awaited, answer} end) end
+    }
+    let whole = %Request{request | inside: [inside]}
+    let child = Processes.launch_monitored(
+      fn -> Processes.post(box, {:done, Folder.downloaded(whole, work(whole))}) end,
+      box,
+      fn who, why -> {:ended, why, Processes.last_words(who)} end
+    )
+
+    Processes.tie(child, self())
+    child
+  end
+
+  # Uses its own mailbox, because the route may receive messages of its own.
+  fn asked(box: Pid(Message), question: (Pid(t)) -> Message) :: t do
+    let answer: Mailbox(t) = Mailbox.open()
+
+    Processes.post(box, question(Mailbox.pid(answer)))
+    case Mailbox.take(answer, -1) do
+      {:value, given} -> given
+      :empty -> exit(:wrong_answer)
+    end
+  end
+
+  fn waited(run: Run(s)) :: {Response.Raw, KeptBody.Kept(s)} when s: BodySource do
+    let left = run.deadline - Clock.now_ms()
+
+    case Mailbox.take(run.held, if (left < 0), do: 0, else: left) do
+      {:value, {:done, response}} -> {response, run.kept}
+
+      {:value, {:ended, why, words}} ->
+        {Broken.answer(run.limits, why, words), %KeptBody.Kept{run.kept | passed: [%Passed{broken: true}]}}
+
+      {:value, {:holds, tell}} -> waited(%Run{run | holds: [tell | run.holds]})
+
+      # The function of a socket has no time limit. The route process stays only for what it must close.
+      {:value, {:later, {:talk, talk}}} ->
+        let alone = talk.alone
+
+        case run.holds do
+          [] -> alone()
+          _ -> :ok
+        end
+        Later.dropped(run.kept.later)
+        {Bare.switching(), %KeptBody.Kept{run.kept | later: [{:talk, lasting(run, talk)}]}}
+
+      {:value, {:later, later}} -> waited(%Run{run | kept: %KeptBody.Kept{run.kept | later: [later]}})
+
+      {:value, {:body, asker}} ->
+        let {body, kept} = KeptBody.read(run.kept, run.body_bytes)
+
+        Processes.post(asker, Inside.body(body))
+        waited(%Run{run | kept: kept})
+
+      {:value, {:form, asker}} -> waited(formed(run, asker))
+
+      {:value, {:head, head}} ->
+        waited(%Run{run | head: [head]})
+
+      {:value, {:part, bytes, awaited, asker}} ->
+        Processes.post(asker, :ok)
+        # When a middleware runs the route twice, only the last run counts.
+        Later.dropped(run.kept.later)
+        let later = [{:parts, parts(run, bytes)}]
+        let head = case run.head do
+          [own | _] -> %Response.Raw{own | goes_on: true}
+          [] -> Bare.beginning(run.content_type)
+        end
+        let whole = if (awaited), do: Response.with_header(head, "x-accel-buffering", "no"), else: head
+
+        {whole, %KeptBody.Kept{run.kept | later: later}}
+
+      :empty ->
+        let cut = cutting(run)
+
+        cut(:too_slow)
+        {Problem.response(503, "timeout"), run.kept}
+    end
+  end
+
+  fn cutting(run: Run(s)) :: Inside.CutTeller do
+    let child = run.child
+    let tell = telling(run)
+
+    fn why ->
+      tell(why)
+      Processes.kill(child)
+    end
+  end
+
+  fn telling(run: Run(s)) :: Inside.CutTeller do
+    let holds = run.holds
+
+    fn why -> List.each(holds, fn tell -> tell(why) end) end
+  end
+
+  fn parts(run: Run(s), first: Binary) :: Parts do
+    let held = run.held
+    let cut = cutting(run)
+    let name = run.name
+    let ms = run.run_ms
+
+    %Parts{
+      first: first,
+      next: fn -> next(held, cut, name, ms) end,
+      stop: fn -> cut(:client_left) end,
+      file: run.head != []
+    }
+  end
+
+  # `ms` is for each part, not for all of them. The next part is made while the client reads the last one.
+  fn next(held: Mailbox(Message), shared cut: Inside.CutTeller, name: String, ms: Int) :: Parts.Told do
+    case Mailbox.take(held, ms) do
+      {:value, {:part, bytes, _, asker}} ->
+        Processes.post(asker, :ok)
+        {:part, bytes}
+
+      {:value, {:done, response}} when response.status < 400 ->
+        {:last, response.body}
+
+      {:value, {:done, response}} ->
+        let reason = response.reason
+        let why = if (reason == nil), do: "#{response.status}", else: reason
+
+        Log.error("#{name} failed after it wrote, so its answer was cut: #{why}")
+        :cut
+
+      {:value, {:ended, _, _}} ->
+        :cut
+
+      {:value, {:body, asker}} ->
+        Processes.post(asker, {:error, Problem.internal()})
+        next(held, cut, name, ms)
+
+      {:value, {:form, asker}} ->
+        Processes.post(asker, {:error, Problem.internal()})
+        next(held, cut, name, ms)
+
+      {:value, {:later, _}} ->
+        next(held, cut, name, ms)
+
+      {:value, {:holds, _}} ->
+        next(held, cut, name, ms)
+
+      {:value, {:head, _}} ->
+        next(held, cut, name, ms)
+
+      :empty ->
+        cut(:too_slow)
+        Log.warning("#{name} wrote nothing for #{ms} ms, so its answer was cut")
+        :cut
+    end
+  end
+
+  fn lasting(run: Run(s), talk: Talk) :: Talk do
+    let held = run.held
+    let cut = cutting(run)
+    let name = run.name
+    let ms = run.run_ms
+
+    %Talk{talk | name: name, run_ms: ms, ended: fn -> left(held, cut, name, ms) end, cut: cut, note: telling(run)}
+  end
+
+  # The function of a socket ended. The values of the request have `ms` to close.
+  fn left(held: Mailbox(Message), shared cut: Inside.CutTeller, name: String, ms: Int) :: :ok do
+    case Mailbox.take(held, ms) do
+      {:value, {:done, _}} ->
+        :ok
+
+      {:value, {:ended, _, _}} ->
+        :ok
+
+      {:value, _} ->
+        left(held, cut, name, ms)
+
+      :empty ->
+        cut(:too_slow)
+        Log.warning("#{name} did not end in the #{ms} ms after its socket closed")
+    end
+  end
+
+  # Receiving a form does not count in the time of the route. The network has its own limit.
+  fn formed(run: Run(s), asker: Pid(SentForm.Read)) :: Run(s) when s: BodySource do
+    let started = Clock.now_ms()
+
+    case run.form do
+      nil ->
+        Processes.post(asker, {:ok, []})
+        run
+
+      form ->
+        let {read, kept} = KeptBody.form(run.kept, form, run.headers)
+
+        Processes.post(asker, read)
+        %Run{run | kept: kept, deadline: run.deadline + Clock.now_ms() - started}
+    end
+  end
+end

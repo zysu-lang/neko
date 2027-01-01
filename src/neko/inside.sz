@@ -1,0 +1,104 @@
+from neko.streams import { Later }
+from neko.bodies import { SentForm }
+from neko.routing import { Problem }
+from neko.tracing import { Tracing }
+from neko.providers import { Holding }
+from neko.security import { CookieKeys }
+from neko.parameters import { Precondition }
+
+# What Neko keeps beside a request while it is answered. A route never gets one.
+mod Inside do
+  pub type Body = Result(Binary, Response.Raw)
+
+  pub type CutTeller = (Neko.Cut) -> :ok
+
+  pub struct
+    read_body: (() -> Body)? = nil,
+    # Set when a middleware asks `next` for something; then nothing inside runs.
+    wanted: Middleware.Wanted? = nil,
+    hidden cookie_keys: CookieKeys? = nil,
+    upgrades: Bool = false,
+    read_form: (() -> SentForm.Read)? = nil,
+    open: ((Later) -> :ok)? = nil,
+    # Registers a value to close after the route, with what hears that the route is cut.
+    holds: ((CutTeller) -> :ok)? = nil,
+    # Writes a part. The Bool says whether the client waits for it. Returns when the connection took it.
+    write: ((Binary, Bool) -> :ok)? = nil,
+    # Sends a head other than a 200 with the type of the route, before the first part.
+    begin: ((Response.Raw) -> :ok)? = nil,
+    holding: Pid(Holding.Message)? = nil,
+    # Empty without `trace:`. A list, so that a copy is only a pointer.
+    trace: [Tracing.Open] = [],
+    stop: Precondition.Stop = :never
+
+  pub fn of(request: Request) :: Inside do
+    case request.inside do
+      [one | _] -> copy one
+      [] -> %Inside{}
+    end
+  end
+
+  pub fn quiet(request: Request) :: Request do
+    let inside = of(request)
+
+    if (inside.trace == []) do
+      request
+    else
+      %Request{request | inside: [%Inside{inside | trace: Tracing.quiet(inside.trace)}]}
+    end
+  end
+
+  # The request without any way to the connection.
+  pub fn shown(request: Request) :: Request, do: %Request{copy request | inside: []}
+
+  pub fn body(read: Result(Binary, Int)) :: Body do
+    case read do
+      {:ok, bytes} -> {:ok, bytes}
+      {:error, status} -> {:error, refused_body(status)}
+    end
+  end
+
+  pub fn refused_body(status: Int) :: Response.Raw do
+    case status do
+      413 -> Problem.response(413, "too_large")
+      408 -> Problem.response(408, "timeout")
+      _ -> Problem.response(400, "malformed")
+    end
+  end
+
+  pub fn read(request: Request) :: Body do
+    let read = of(request).read_body
+
+    if (read == nil), do: {:ok, Binary.new(0)}, else: read()
+  end
+
+  pub fn form(request: Request) :: SentForm.Read do
+    let read = of(request).read_form
+
+    if (read == nil), do: {:ok, []}, else: read()
+  end
+
+  pub fn opened(request: Request, later: Later) :: :ok do
+    let open = of(request).open
+
+    if (open == nil), do: :ok, else: open(later)
+  end
+
+  pub fn held(request: Request, tell: CutTeller) :: :ok do
+    let holds = of(request).holds
+
+    if (holds == nil), do: :ok, else: holds(tell)
+  end
+
+  pub fn begun(request: Request, head: Response.Raw) :: :ok do
+    let begin = of(request).begin
+
+    if (begin == nil), do: :ok, else: begin(head)
+  end
+
+  pub fn written(request: Request, bytes: Binary) :: :ok do
+    let write = of(request).write
+
+    if (write == nil), do: :ok, else: write(bytes, false)
+  end
+end

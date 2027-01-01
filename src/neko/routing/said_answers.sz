@@ -1,0 +1,41 @@
+from neko import { Response }
+from neko.schemas import { Shape }
+from std.net.http import { Answer }
+
+# What @Neko.on_error gives for each reason without a value. Implemented for the list that the compiler makes.
+protocol SaidAnswers do
+  fn answers(said: self) :: [Refusal.Answer]
+
+  fn body(type self) :: Shape?
+end
+
+impl SaidAnswers, for: [{String, Int}] do
+  fn answers(said) do
+    List.map(said, fn one ->
+      let {name, status} = one
+
+      %Refusal.Answer{name: copy name, status: status}
+    end)
+  end
+
+  fn body(type self), do: nil
+end
+
+impl SaidAnswers, for: [{String, Response(t)}] when t: Answer do
+  fn answers(said) do
+    List.map(said, fn one ->
+      let {name, given} = one
+      let raw = Response.raw(given, usual: 0)
+
+      %Refusal.Answer{name: copy name, status: raw.status, example: Response.body_text(raw)}
+    end)
+  end
+
+  fn body(type self), do: Shape.answered(Shape.of(t), Answer.kind(t))
+end
+
+impl SaidAnswers, for: [Never] do
+  fn answers(_said), do: []
+
+  fn body(type self), do: nil
+end

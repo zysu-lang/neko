@@ -1,0 +1,10 @@
+[project]
+name = "shop_postgres"
+entry = "src/main.sz:Main.main"
+
+[dependencies]
+otel = "0.3.0"
+zypg = "0.4.0"
+
+[dependencies.neko]
+path = "../.."

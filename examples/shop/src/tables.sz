@@ -1,0 +1,12 @@
+mod Tables do
+  pub struct
+    users: [User] = [],
+    orders: [Order] = [],
+    stock: %{String => Int}
+
+  pub fn sample() :: Tables do
+    let users = [%User{id: 7, name: "Ana"}, %User{id: 8, name: "Rui"}]
+
+    %Tables{users: users, stock: Map.from_pairs([{"tea", 5}, {"cup", 2}])}
+  end
+end

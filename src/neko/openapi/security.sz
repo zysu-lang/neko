@@ -1,0 +1,51 @@
+from neko.parameters import { Seen }
+from neko.schemas import { Node, Schema }
+
+# @Neko.credential in OpenAPI. Values and defaults are never shown.
+mod Security do
+  pub fn schemes(seen: [Seen]) :: [{String, Node}] do
+    List.map(credentials(Seen.merged(seen)), fn one ->
+      {named(one), Schema.object(form(one) ++ Schema.described(one.doc))}
+    end)
+  end
+
+  fn form(credential: Seen) :: [{String, Node}] do
+    case credential.scheme do
+      nil -> [{"type", Schema.text("apiKey")}, {"in", Schema.text("header")}, {"name", Schema.text(credential.name)}]
+      _ -> [{"type", Schema.text("http")}, {"scheme", Schema.text(named(credential))}]
+    end
+  end
+
+  fn named(credential: Seen) :: String do
+    case credential.scheme do
+      nil -> String.lower(credential.name)
+      :bearer -> "bearer"
+      :basic -> "basic"
+    end
+  end
+
+  pub fn needed(seen: [Seen]) :: [{String, Node}] do
+    let found = credentials(seen)
+    let {required, optional} = List.partition(found, fn one -> one.required end)
+    let least = if (List.length(optional) == 0), do: [], else: [together(required)]
+
+    if (List.length(found) == 0), do: [], else: [{"security", {:array, [together(found) | least]}}]
+  end
+
+  fn together(credentials: [Seen]) :: Node do
+    Schema.object(List.map(credentials, fn one -> {named(one), {:array, []}} end))
+  end
+
+  # RFC 9110, 15.5.2: a 401 has WWW-Authenticate.
+  pub fn refused(status: Int) :: [{String, Node}] do
+    if (status == 401) do
+      let header = [{"description", Schema.text("What the server asks for.")}, {"schema", Schema.typed("string")}]
+
+      [{"headers", Schema.object([{"WWW-Authenticate", Schema.object(header)}])}]
+    else
+      []
+    end
+  end
+
+  fn credentials(seen: [Seen]) :: [Seen], do: List.filter(seen, fn one -> one.place == "credential" end)
+end

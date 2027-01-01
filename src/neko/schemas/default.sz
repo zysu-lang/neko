@@ -1,0 +1,28 @@
+from std.text import { Json }
+from std.compile.annotations import { TypeName }
+
+mod Default do
+  pub fn node(book: Book, written: String?, holds: TypeName) :: Node? do
+    cond do
+      written == nil or written == "nil" ->
+        nil
+
+      written == "%{}" ->
+        Schema.object([])
+
+      String.starts_with?(written, ":") ->
+        let word = Book.word(book, holds, String.slice(written, 1, String.byte_size(written) - 1))
+
+        if (word == nil), do: nil, else: Schema.text(word)
+
+      true -> literal(written)
+    end
+  end
+
+  fn literal(written: String) :: Node? do
+    case Json.decode(Node, written) do
+      {:ok, node} -> node
+      {:error, _} -> nil
+    end
+  end
+end

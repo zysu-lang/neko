@@ -1,0 +1,53 @@
+mod Percent do
+  pub type Decoded = Result(String, :bad_escape)
+
+  pub fn decoded(text: String) :: Decoded do
+    if (String.contains?(text, "%")), do: unescaped(text), else: {:ok, text}
+  end
+
+  # For a form or a query, where + is a space.
+  pub fn form_decoded(text: String) :: Decoded, do: decoded(String.replace(text, "+", " "))
+
+  fn unescaped(text: String) :: Decoded do
+    with {:ok, bytes} <- written(text, 0, "") do
+      case Binary.to_string(Binary.from_string(bytes)) do
+        nil -> {:error, :bad_escape}
+        plain -> {:ok, plain}
+      end
+    end
+  end
+
+  # UTF-8 can only be checked after the last byte.
+  fn written(text: String, at: Int, sink made: String) :: Decoded do
+    cond do
+      at >= String.byte_size(text) -> {:ok, made}
+
+      String.byte_at(text, at) != 37 ->
+        let byte = String.byte_at(text, at)
+
+        written(text, at + 1, String.byte_appended(made, byte))
+
+      true ->
+        with {:ok, byte} <- escape(text, at + 1) do
+          written(text, at + 3, String.byte_appended(made, byte))
+        end
+    end
+  end
+
+  fn escape(text: String, at: Int) :: Result(Int, :bad_escape) do
+    with {:ok, high} <- digit(text, at), {:ok, low} <- digit(text, at + 1) do
+      if (high + low == 0), do: {:error, :bad_escape}, else: {:ok, high * 16 + low}
+    end
+  end
+
+  fn digit(text: String, at: Int) :: Result(Int, :bad_escape) do
+    let byte = if (at < String.byte_size(text)), do: String.byte_at(text, at), else: 0
+
+    cond do
+      byte >= 48 and byte <= 57 -> {:ok, byte - 48}
+      byte >= 65 and byte <= 70 -> {:ok, byte - 55}
+      byte >= 97 and byte <= 102 -> {:ok, byte - 87}
+      true -> {:error, :bad_escape}
+    end
+  end
+end

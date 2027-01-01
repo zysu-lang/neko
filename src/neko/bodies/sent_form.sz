@@ -1,0 +1,243 @@
+from std.os import { Mailbox }
+from std.net.http import { Http }
+from neko import { Inside, Response }
+from neko.serving import { Limits, Log }
+from neko.routing import { Problem, Route }
+from neko.parameters import { FieldFault, Pairs }
+from std.form import { Form, FormError, FormLimits, FormPart, Upload }
+
+# Read whole at the first @Neko.form or @Neko.file. Texts stay in memory and files go to disk. Fields that the route
+# does not read are dropped.
+mod SentForm do
+  pub type Read = Result([Form.Field], Response.Raw)
+
+  pub struct
+    texts: [String],
+    files: [{String, FileRule}],
+    text_bytes: Int,
+    folder: String
+
+  pub fn of(route: Route, limits: Limits) :: SentForm? do
+    let texts = List.filter(route.seen, fn one -> one.place == "form" end)
+    let files = List.flat_map(route.seen, fn one ->
+      case one.file do
+        nil -> []
+        rule -> [{one.name, rule}]
+      end
+    end)
+
+    if (texts == [] and files == []) do
+      nil
+    else
+      %SentForm{
+        texts: List.map(texts, fn one -> one.name end),
+        files: files,
+        text_bytes: limits.body_bytes,
+        folder: limits.upload_folder
+      }
+    end
+  end
+
+  pub fn whole_bytes(form: SentForm) :: Int do
+    let sizes = List.map(form.files, fn one ->
+      let {_, rule} = one
+
+      rule.max_bytes * rule.max_files
+    end)
+
+    form.text_bytes + List.sum(sizes) + 65536
+  end
+
+  pub fn read(form: SentForm, headers: [{String, String}], source: s) :: {Read, s} when s: BodySource do
+    let content_type = case Http.field_of(headers, "content-type") do
+      nil -> ""
+      written -> written
+    end
+    let said = Http.field_of(headers, "content-length")
+    let size = if (said == nil), do: nil, else: String.to_int(said)
+    let kind = String.lower(content_type)
+
+    cond do
+      size != nil and size > whole_bytes(form) -> {{:error, too_large()}, source}
+      BodyType.coded?(headers) -> {{:error, BodyType.coding_refused()}, source}
+      String.starts_with?(kind, "multipart/form-data") -> parts(form, content_type, source)
+      form.files == [] and String.starts_with?(kind, "application/x-www-form-urlencoded") -> pairs(form, source)
+      true -> {{:error, other_type(form)}, source}
+    end
+  end
+
+  fn pairs(form: SentForm, source: s) :: {Read, s} when s: BodySource do
+    let {body, left} = BodySource.read(source, form.text_bytes)
+    let read = with {:ok, bytes} <- Inside.body(body) do
+      let text = Binary.to_string(bytes)
+      let found = if (text == nil), do: {:error, :bad_escape}, else: Pairs.query(text)
+
+      case found do
+        {:ok, pairs} -> {:ok, List.map(pairs, fn pair -> field(pair) end)}
+        {:error, _} -> {:error, malformed()}
+      end
+    end
+
+    {read, left}
+  end
+
+  fn field(pair: Pairs.Pair) :: Form.Field do
+    let {name, value} = pair
+
+    %Form.Field{part: %FormPart{name: name}, value: {:bytes, Binary.from_string(value)}}
+  end
+
+  fn parts(form: SentForm, content_type: String, source: s) :: {Read, s} when s: BodySource do
+    let refused: Mailbox(FormPart) = Mailbox.open()
+    let to = Mailbox.pid(refused)
+    let limits = %FormLimits{field_bytes: form.text_bytes, whole_bytes: whole_bytes(form)}
+    let {read, left} = BodySource.form(source, content_type, limits, fn part ->
+      place(form, part, to)
+    end)
+
+    case {read, Mailbox.take(refused, 0)} do
+      {{:error, why}, _} -> {{:error, failed(why, form)}, left}
+
+      {{:ok, fields}, {:value, part}} ->
+        Form.drop(fields)
+        {{:error, other_file(form, part)}, left}
+
+      {{:ok, fields}, :empty} -> {fitting(form, fields), left}
+    end
+  end
+
+  # A browser sends an empty file without a name when none was chosen.
+  fn place(form: SentForm, part: FormPart, refused: Pid(FormPart)) :: Form.Place do
+    let rule = rule(form, part.name)
+    let named = part.filename != nil and part.filename != ""
+
+    cond do
+      rule == nil -> if (part.filename == nil and List.member?(form.texts, part.name)), do: :memory, else: :skip
+
+      not named -> :skip
+
+      FileRule.takes?(rule, part.content_type) -> {:file, form.folder}
+
+      true ->
+        send refused, copy part
+        :skip
+    end
+  end
+
+  fn rule(form: SentForm, name: String) :: FileRule? do
+    case List.find(form.files, fn one ->
+      let {found, _} = one
+
+      found == name
+    end) do
+      nil -> nil
+      {_, rule} -> rule
+    end
+  end
+
+  fn fitting(form: SentForm, fields: [Form.Field]) :: Read do
+    let faults = List.flat_map(form.files, fn one ->
+      let {name, rule} = one
+      let sent = uploads(fields, name)
+      let large = List.any?(sent, fn upload -> upload.size > rule.max_bytes end)
+      let lie = List.find(sent, fn upload -> FileRule.lies?(rule, upload) end)
+
+      cond do
+        large -> [too_large_file(name, "is larger than #{rule.max_bytes} bytes")]
+        List.length(sent) > rule.max_files -> [too_large_file(name, "takes at most #{rule.max_files} files")]
+        lie != nil -> [unsupported(%FieldFault{place: "form", path: name, message: "is not of the type that it says"})]
+        true -> []
+      end
+    end)
+
+    case faults do
+      [] -> {:ok, fields}
+
+      [first | _] ->
+        Form.drop(fields)
+        {:error, first}
+    end
+  end
+
+  pub fn uploads(fields: [Form.Field], name: String) :: [Upload] do
+    List.flat_map(fields, fn field ->
+      case field.value do
+        {:file, upload} when field.part.name == name -> [upload]
+        _ -> []
+      end
+    end)
+  end
+
+  pub fn text(fields: [Form.Field], name: String) :: Binary? do
+    let found = List.find(fields, fn field ->
+      let text = case field.value do
+        {:bytes, _} -> true
+        _ -> false
+      end
+
+      text and field.part.name == name
+    end)
+
+    if (found == nil) do
+      nil
+    else
+      case found.value do
+        {:bytes, bytes} -> bytes
+        _ -> nil
+      end
+    end
+  end
+
+  fn failed(why: FormError, form: SentForm) :: Response.Raw do
+    case why do
+      :not_a_form -> other_type(form)
+
+      :too_many_fields -> too_large()
+
+      {:too_large, {:field, name}} -> too_large_file(name, "is larger than #{form.text_bytes} bytes")
+
+      {:too_large, _} -> too_large()
+
+      {:source, :too_large} -> too_large()
+
+      {:source, :timeout} -> Problem.response(408, "timeout")
+
+      {:file, _} ->
+        Log.error(FormError.show(why))
+        Problem.internal()
+
+      _ -> malformed()
+    end
+  end
+
+  fn malformed() :: Response.Raw, do: Problem.response(400, "malformed")
+
+  fn too_large() :: Response.Raw, do: Problem.response(413, "too_large")
+
+  fn too_large_file(name: String, message: String) :: Response.Raw do
+    let fault = %FieldFault{place: "form", path: name, message: message}
+
+    Problem.written(413, %Problem{error: "too_large", fields: [fault]})
+  end
+
+  fn other_type(form: SentForm) :: Response.Raw do
+    let kind = if (form.files == []) do
+      "multipart/form-data, or application/x-www-form-urlencoded"
+    else
+      "multipart/form-data"
+    end
+
+    unsupported(%FieldFault{place: "header", path: "content-type", message: "send #{kind}"})
+  end
+
+  fn other_file(form: SentForm, part: FormPart) :: Response.Raw do
+    let rule = rule(form, part.name)
+    let types = if (rule == nil), do: [], else: rule.types
+
+    unsupported(%FieldFault{place: "form", path: part.name, message: "send #{String.join(types, " or ")}"})
+  end
+
+  fn unsupported(fault: FieldFault) :: Response.Raw do
+    Problem.written(415, %Problem{error: "unsupported_media_type", fields: [fault]})
+  end
+end

@@ -1,0 +1,44 @@
+from neko.serving import { Log }
+from std.net.http import { Answer, Given, Kind }
+
+# A 303 to a path of this host. A path that leads elsewhere gives a 500.
+mod Redirect do
+  pub struct
+    to: String,
+    away: Bool = false
+
+  # To another site. Never build the address from what the client sent.
+  pub fn outside(address: String) :: Redirect, do: %Redirect{to: address, away: true}
+
+  # A browser reads // and /\ as another host, and drops tabs and line breaks first.
+  pub fn good?(redirect: Redirect) :: Bool do
+    let to = redirect.to
+    let plain = List.all?(List.range(0, String.byte_size(to)), fn at ->
+      let byte = String.byte_at(to, at)
+
+      byte > 32 and byte != 127 and byte != 92
+    end)
+    let there = if (redirect.away) do
+      String.starts_with?(to, "https://") or String.starts_with?(to, "http://")
+    else
+      String.starts_with?(to, "/") and not String.starts_with?(to, "//")
+    end
+
+    plain and there
+  end
+end
+
+impl Answer, for: Redirect do
+  fn kind(type self), do: %Kind{status: 303}
+
+  fn given(value) do
+    if (Redirect.good?(value)) do
+      %Given{body: :none, headers: [{"location", value.to}]}
+    else
+      let wanted = if (value.away), do: "Redirect.outside takes an https:// address", else: "to: is a path of this host"
+
+      Log.error("a redirect was not sent: #{wanted}")
+      nil
+    end
+  end
+end

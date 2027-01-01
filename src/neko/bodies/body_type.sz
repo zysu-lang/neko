@@ -1,0 +1,55 @@
+from neko import { Response }
+from std.net.http import { Http }
+from neko.routing import { Problem }
+from neko.parameters import { FieldFault }
+
+# A JSON body must say that it is JSON. Any page may send text or a form with the cookies of the visitor and no
+# preflight, but not JSON (Fetch, "CORS-safelisted request-header").
+mod BodyType do
+  pub type Kind = :json | :other | :unsaid
+
+  pub fn of(headers: [{String, String}]) :: Kind do
+    case Http.field_of(headers, "content-type") do
+      nil -> :unsaid
+      written -> if (json?(String.lower(written))), do: :json, else: :other
+    end
+  end
+
+  # application/json, or a +json type. Parameters after ; are ignored.
+  fn json?(written: String) :: Bool do
+    let name = case String.split_once(written, ";") do
+      nil -> String.trim(written)
+      {first, _} -> String.trim(first)
+    end
+    let whole = not String.contains?(name, " ") and not String.contains?(name, ",")
+
+    name == "application/json" or
+      (whole and String.starts_with?(name, "application/") and String.ends_with?(name, "+json"))
+  end
+
+  # Compressed bodies are refused: a small one may expand without limit.
+  pub fn coded?(headers: [{String, String}]) :: Bool do
+    List.any?(Http.values_named(headers, "content-encoding", []), fn written ->
+      List.any?(String.split(written, ","), fn one -> String.lower(String.trim(one)) != "identity" end)
+    end)
+  end
+
+  # RFC 9110, 12.5.3: a 415 for the encoding says what is accepted.
+  pub fn coding_refused() :: Response.Raw do
+    let fault = %FieldFault{place: "header", path: "content-encoding", message: "send the body as it is"}
+    let answer = Problem.written(415, %Problem{error: "unsupported_media_type", fields: [fault]})
+
+    Response.with_header(answer, "accept-encoding", "identity")
+  end
+
+  pub fn wanted() :: FieldFault do
+    %FieldFault{place: "header", path: "content-type", message: "send application/json"}
+  end
+
+  # RFC 9110, 12.5.1: Accept in an answer is what the server takes.
+  pub fn refused() :: Response.Raw do
+    let answer = Problem.written(415, %Problem{error: "unsupported_media_type", fields: [wanted()]})
+
+    Response.with_header(answer, "accept", "application/json")
+  end
+end

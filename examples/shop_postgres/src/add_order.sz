@@ -1,0 +1,11 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+
+mod AddOrder do
+  @Zypg.query("insert into orders (owner, item, count) values (:owner, :item, :count) returning owner, item, count")
+  pub struct
+    owner: Int,
+    item: String,
+    count: Int
+  derive Encode
+end

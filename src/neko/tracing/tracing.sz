@@ -1,0 +1,158 @@
+from std.os import { Clock, Counter, Loan, Processes }
+from otel import { Receiver, Span, TraceContext, Tracer }
+
+# The span of each request. Only this folder knows the library `otel`.
+mod Tracing do
+  pub type Teller = Tracer
+
+  pub type Open = Span
+
+  # Whose `traceparent` is believed. Who is believed chooses the trace, and whether it is recorded.
+  pub type Trust = :nobody | :proxy | :anybody
+
+  pub struct
+    teller: Teller,
+    trust: Trust = :nobody
+
+  # The most that the last spans may take at shutdown.
+  fn flush_ms() :: Int, do: 1500
+
+  fn margin_ms() :: Int, do: 100
+
+  # Counted apart, so that closing waits only for the spans of this app.
+  pub fn of(teller: Teller, trust: Trust) :: Tracing, do: %Tracing{teller: Tracer.apart(teller), trust: trust}
+
+  pub fn fault(teller: Teller?, trust: Trust, proxied: Bool) :: String? do
+    cond do
+      trust != :nobody and teller == nil -> "trace_from: needs trace:, which says who gets the spans"
+      trust == :proxy and not proxied -> "trace_from: :proxy needs proxy:, with the addresses of the proxies"
+      true -> nil
+    end
+  end
+
+  # The address is left out, because it may hold personal data.
+  pub fn begun(tracing: Tracing, method: String, scheme: String, headers: [{String, String}], by_proxy: Bool) :: Open do
+    let believed = tracing.trust == :anybody or (tracing.trust == :proxy and by_proxy)
+    let parent = if (believed), do: TraceContext.from_headers(headers), else: nil
+    let name = known(method)
+    let word = if (name == "_OTHER"), do: "HTTP", else: name
+    let known = [{"http.request.method", {:text, name}}, {"url.scheme", {:text, copy scheme}}]
+
+    Span.begin(tracing.teller, word, kind: :server, parent: parent, attributes: known)
+  end
+
+  # Ties the log lines of this process, and of the ones that it starts, to the request. The caller restores the
+  # previous mark.
+  pub fn entered(span: Open) :: :ok do
+    let number = Span.request(span)
+
+    if (number != 0) do
+      let _ = Processes.trace_as(number)
+    end
+    :ok
+  end
+
+  # The client may send any word as the method.
+  pub fn known(method: String) :: String do
+    let all = ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY"]
+
+    if (List.member?(all, method)), do: method, else: "_OTHER"
+  end
+
+  # `route` is "/users/:id", or "" without one. `cut` says that the answer was not complete.
+  pub fn answered(trace: [Open], method: String, route: String, status: Int, cut: Bool) :: :ok do
+    case trace do
+      [span | _] when Span.recorded?(span) ->
+        let answered = Span.set(span, "http.response.status_code", status)
+        let placed = if (route == ""), do: answered, else: routed(answered, known(method), route)
+
+        cond do
+          status >= 500 -> Span.finish(Span.set(placed, "error.type", "#{status}"), outcome: {:failed, ""})
+          cut -> Span.finish(Span.set(placed, "error.type", "cut"), outcome: {:failed, "the answer was cut"})
+          true -> Span.finish(placed)
+        end
+
+      # Not recorded, but what is kept for the request must be released.
+      [span | _] ->
+        Span.finish(span)
+
+      [] ->
+        :ok
+    end
+  end
+
+  # Drops the span and the ones under it. Lines of `Log` are still sent.
+  pub fn dropped(trace: [Open]) :: :ok do
+    case trace do
+      [span | _] ->
+        case span.loan do
+          [loan | _] ->
+            if (Loan.settle(loan)) do
+              # Shutdown no longer waits for it.
+              List.each(span.to, fn receiver ->
+                let _ = Counter.add(receiver.open, -1)
+
+                :ok
+              end)
+              Receiver.over(span.whole, false)
+            else
+              :ok
+            end
+
+          [] -> :ok
+        end
+
+      [] -> :ok
+    end
+  end
+
+  # `began` is 0 when requests are not logged, and then the span has the time.
+  pub fn took_ms(trace: [Open], began: Int) :: Int do
+    let start = case trace do
+      [span | _] when began == 0 and Span.recorded?(span) -> span.began
+      _ -> began
+    end
+
+    if (start == 0), do: 0, else: (Clock.monotonic_ns() - start) / 1000000
+  end
+
+  # Child spans can be dropped only when the request is kept together, by `logs:` or `whole:`. Otherwise they would
+  # already be sent, so none are made.
+  pub fn quiet(trace: [Open]) :: [Open] do
+    List.map(trace, fn span ->
+      if (List.empty?(span.whole)), do: %Span{context: copy span.context, lines: copy span.lines}, else: copy span
+    end)
+  end
+
+  fn routed(sink span: Open, method: String, route: String) :: Open do
+    let word = if (method == "_OTHER"), do: "HTTP", else: method
+
+    Span.set(Span.named(span, "#{word} #{route}"), "http.route", route)
+  end
+
+  # A route may outlive its connection, and must not keep the span from being reported.
+  pub fn lent(span: Open) :: [Open], do: [Span.lent(span)]
+
+  pub fn span(trace: [Open]) :: Open do
+    case trace do
+      [span | _] -> copy span
+      [] -> Span.none()
+    end
+  end
+
+  # Waits for the last spans after everything else closed. `left` is the time until the program must end, or 0 for
+  # no limit.
+  pub fn closing(tracing: Tracing, close: (Int) -> :ok) :: (Int) -> :ok do
+    let teller = tracing.teller
+
+    fn left ->
+      let began = Clock.monotonic_ns()
+
+      close(left)
+      let spent = (Clock.monotonic_ns() - began) / 1000000
+      let most = if (left == 0), do: flush_ms(), else: Int.min(flush_ms(), left - spent - margin_ms())
+
+      if (most > 0), do: Tracer.drain(teller, most), else: :ok
+    end
+  end
+end

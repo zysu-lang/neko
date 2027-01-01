@@ -1,0 +1,128 @@
+from std.net import { Ip }
+from std.crypto import { Sha256 }
+from neko.routing import { Problem }
+from std.os import { Clock, Random }
+
+# How many requests each client may send. A client may use all of them at once, and gets them back one by one (GCRA).
+# The table has a fixed size. Each client has two places, by a keyed digest, and is refused only when both are full.
+# So nobody exceeds the limit, but an innocent client may be refused when two others at their limit hold both of its
+# places: about 1 in 4,000 with a thousand such clients.
+mod Limiter do
+  pub type Every = :second | :minute | :hour
+
+  pub type Message = {:take, Places, Reply(Int)} | :close
+
+  pub type Places = {Int, Int}
+
+  pub type Table = Array(Int)
+
+  pub struct
+    keeper: Pid(Message),
+    keyed: Sha256
+
+  pub struct Pace do
+    each: Int
+    ahead: Int
+  end
+
+  # 1 MiB for each limiter.
+  fn places() :: Int, do: 131072
+
+  pub fn open(count: Int, every: Every) :: Limiter do
+    let pace = pace(count, every)
+    let keeper = spawn fn -> keeping(empty(), pace) end
+
+    case Random.bytes(32) do
+      nil -> exit(:no_chance)
+      key -> %Limiter{keeper: keeper, keyed: Sha256.added(Sha256.new(), key)}
+    end
+  end
+
+  pub fn close(limiter: Limiter) :: :ok do
+    send limiter.keeper, :close
+    :ok
+  end
+
+  pub fn passes?(limiter: Limiter, client: String) :: Bool, do: seconds_left(limiter, client) == 0
+
+  # Takes one request. Gives the seconds to wait, or 0 when it may go on.
+  pub fn seconds_left(limiter: Limiter, client: String) :: Int do
+    let places = places_of(limiter, client)
+
+    call limiter.keeper, fn asker -> {:take, places, asker} end, timeout: -1
+  end
+
+  pub fn empty() :: Table, do: Array.fill(places(), 0)
+
+  pub fn pace(count: Int, every: Every) :: Pace do
+    let whole = case every do
+      :second -> 1000000000
+      :minute -> 60000000000
+      :hour -> 3600000000000
+    end
+    let each = Int.max(1, whole / Int.max(1, count))
+
+    %Pace{each: each, ahead: whole - each}
+  end
+
+  pub fn places_of(limiter: Limiter, client: String) :: Places do
+    let digest = Sha256.finished(Sha256.added(limiter.keyed, Binary.from_string(client)))
+
+    {number(digest, 0), number(digest, 4)}
+  end
+
+  fn number(digest: Binary, at: Int) :: Int do
+    List.reduce([0, 1, 2], 0, fn more, all ->
+      all * 256 + UInt8.to_int(Binary.at(digest, at + more))
+    end) &&& (places() - 1)
+  end
+
+  fn keeping(sink table: Table, pace: Pace) :: :ok receives Message do
+    receive do
+      {:take, places, asker} ->
+        let {next, left} = taken(table, places, pace, Clock.monotonic_ns())
+
+        reply asker, left
+        keeping(next, pace)
+
+      :close -> :ok
+    end
+  end
+
+  pub fn taken(sink table: Table, places: Places, pace: Pace, now: Int) :: {Table, Int} do
+    let {one, two} = places
+    let first = Array.at(table, one)
+    let second = Array.at(table, two)
+    let back = Int.max(now, Int.min(first, second))
+    let early = back - now - pace.ahead
+
+    if (early > 0) do
+      {table, (early + 999999999) / 1000000000}
+    else
+      let next = back + pace.each
+
+      {Array.set(Array.set(table, one, Int.max(first, next)), two, Int.max(second, next)), 0}
+    end
+  end
+
+  pub fn around(limiter: Limiter, by: ((Request) -> String?)?) :: Middleware do
+    fn request, next ->
+      let client = if (by == nil), do: client(request.client), else: by(request)
+      let left = if (client == nil), do: 0, else: seconds_left(limiter, client)
+
+      if (left == 0), do: next(request), else: Problem.too_many(left)
+    end
+  end
+
+  # One IPv6 customer usually has a whole /64 (RFC 6177). An IPv4-mapped address counts as IPv4.
+  pub fn client(address: Ip.Address?) :: String do
+    if (address == nil) do
+      "gone"
+    else
+      let bytes = Ip.bytes16(address)
+      let bare = Ip.unmapped(address)
+
+      if (Ip.v4?(bare)), do: Ip.text(bare), else: "#{List.map(List.range(0, 8), fn at -> Binary.at(bytes, at) end)}"
+    end
+  end
+end

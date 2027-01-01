@@ -1,0 +1,10 @@
+from std.codec import { Encode }
+
+mod Photo do
+  pub struct
+    who: String,
+    address: String,
+    # In bytes.
+    size: Int
+  derive Encode
+end

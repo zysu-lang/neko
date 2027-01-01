@@ -1,0 +1,62 @@
+from neko import { Neko }
+from otel import { Span }
+from zypg import { Zypg }
+
+mod Database do
+  # Up to ten connections, shared by the requests, which reconnect by themselves. A request waits half a second for
+  # one.
+  @Neko.provides(once: :app, close: Zypg.close)
+  pub fn pool() :: {:ok, Zypg} | {:error, String} do
+    with {:ok, settings} <- Settings.read() do
+      case Zypg.pool(settings, connections: 10, wait_ms: 500) do
+        {:ok, pool} -> {:ok, pool}
+        {:error, why} -> {:error, Zypg.show(why)}
+      end
+    end
+  end
+
+  # The pool for one request. With `trace:`, each question has a span under that request.
+  @Neko.provides(once: :request)
+  pub fn traced(@Neko.depends(Database.pool) pool: Zypg, @Neko.span span: Span) :: Zypg, do: Zypg.traced(pool, span)
+
+  @Neko.provides(once: :request, ended: Database.finished)
+  pub fn transaction(@Neko.depends(Database.traced) db: Zypg) :: Zypg, do: done(Zypg.begin(db))
+
+  # Commits only when the answer is good.
+  pub fn finished(db: Zypg, how: Neko.Ending) :: :ok | {:error, Zypg.Failure} do
+    case how do
+      {:answered, status} when status < 400 -> Zypg.commit(db)
+      _ -> Zypg.rollback(db)
+    end
+  end
+
+  # The value of an answer, or the end of the request: no route can do anything about a database that failed.
+  # `Main.broke` writes the answer.
+  pub fn done(answer: Result(t, Zypg.Failure)) :: t do
+    case answer do
+      {:ok, value} -> value
+      {:error, why} -> broke(why)
+    end
+  end
+
+  # Either the database is away, or the question is wrong, which is a bug. Zypg.show leaves out the data of the
+  # rows.
+  pub fn broke(why: Zypg.Failure) :: Never do
+    case why do
+      :pool_full -> raise(:database_away, Zypg.show(why))
+
+      :gone -> raise(:database_away, Zypg.show(why))
+
+      :timeout -> raise(:database_away, Zypg.show(why))
+
+      {:network, _} -> raise(:database_away, Zypg.show(why))
+
+      {:host, _} -> raise(:database_away, Zypg.show(why))
+
+      # The server is starting or stopping.
+      {:server, %Zypg.ServerError{code: "57P0" <> _}} -> raise(:database_away, Zypg.show(why))
+
+      _ -> raise(:database_refused, Zypg.show(why))
+    end
+  end
+end

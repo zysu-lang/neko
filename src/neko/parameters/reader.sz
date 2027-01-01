@@ -1,0 +1,214 @@
+from std.text import { Json }
+from std.net.http import { Http }
+from neko.routing import { Problem }
+from neko.schemas import { Shape, Validator }
+from std.compile.annotations import { ParamInfo }
+from std.codec import { Decode, DecodeError, Encode }
+from neko import { Inside, Media, Neko, Request, Response }
+from neko.security import { Challenge, CookieKeys, Hidden }
+from neko.bodies import { Bodied, BodyType, Filed, SentForm }
+
+# Turns a request into the value of a parameter. nil is an optional one that was left out.
+mod Reader do
+  pub type Read(t) = Result(t?, Response.Raw)
+
+  # A wrong type is a 404: it names something that does not exist.
+  pub fn path(request: Request, info: ParamInfo, type t) :: Read(t) when t: Decode do
+    case converted(Request.find(request.names, info.name), t) do
+      {:ok, value} -> {:ok, value}
+      {:error, _} -> {:error, Problem.not_found()}
+    end
+  end
+
+  pub fn text(found: String?, info: ParamInfo, name: String, type t) :: Read(t) when t: Decode do
+    if (found == nil and required?(info)) do
+      {:error, Problem.missing(info.source, name)}
+    else
+      case converted(found, t) do
+        {:ok, value} -> {:ok, value}
+        {:error, error} -> {:error, Problem.undecoded(info.source, name, DecodeError.message(error))}
+      end
+    end
+  end
+
+  pub fn signed(request: Request, info: ParamInfo, name: String, type t) :: Read(t) when t: Decode do
+    let keys = Inside.of(request).cookie_keys
+    let given = Request.all(Request.cookies(request), name)
+    let found = if (keys == nil), do: nil, else: CookieKeys.opened(keys, name, given, t)
+
+    if (found == nil and required?(info)), do: {:error, Problem.missing("cookie", name)}, else: {:ok, found}
+  end
+
+  pub fn credential(found: Challenge.Given, info: ParamInfo, type t) :: Read(t) when t: Decode do
+    let read = case found do
+      :none -> if (required?(info)), do: nil, else: converted(nil, t)
+      :wrong -> nil
+      {:text, text} -> converted(text, t)
+    end
+
+    case read do
+      {:ok, value} -> {:ok, value}
+      _ -> {:error, Problem.refused(:unauthorized)}
+    end
+  end
+
+  pub fn form(request: Request, info: ParamInfo, name: String, type t) :: Read(t) when t: Decode do
+    with {:ok, fields} <- Inside.form(request) do
+      let bytes = SentForm.text(fields, name)
+      let given = if (bytes == nil), do: "", else: Binary.to_string(bytes)
+
+      cond do
+        given == nil -> {:error, Problem.undecoded("form", name, "is not a text in UTF-8")}
+        bytes == nil or (given == "" and not required?(info)) -> text(nil, info, name, t)
+        true -> text(given, info, name, t)
+      end
+    end
+  end
+
+  pub fn file(request: Request, info: ParamInfo, name: String, type t) :: Read(t) when t: Filed do
+    with {:ok, fields} <- Inside.form(request) do
+      let found = Filed.taken(t, SentForm.uploads(fields, name))
+
+      if (found == nil and required?(info)), do: {:error, Problem.missing("form", name)}, else: {:ok, found}
+    end
+  end
+
+  # The precondition counts only once the body is good.
+  pub fn body(request: Request, info: ParamInfo, note: Neko.Body, type t) :: Read(t) when t: Bodied do
+    case {Bodied.read(t, request, info, note), Inside.of(request).stop} do
+      {{:ok, _}, :at_the_body} -> {:error, Precondition.response()}
+      {read, _} -> read
+    end
+  end
+
+  pub fn raw_body(request: Request, info: ParamInfo) :: Read(Media) do
+    with {:ok, bytes} <- Inside.read(request) do
+      if (Binary.size(bytes) == 0 and not required?(info)) do
+        {:ok, nil}
+      else
+        let written = Http.field_of(request.headers, "content-type")
+
+        {:ok, %Media{content: if (written == nil), do: "", else: copy written, octets: bytes}}
+      end
+    end
+  end
+
+  # Another type is a 415, broken JSON a 400, and a value that does not fit a 422.
+  pub fn typed_body(request: Request, info: ParamInfo, note: Neko.Body, type t) :: Read(t) when t: Decode, t: Encode do
+    let kind = BodyType.of(request.headers)
+
+    cond do
+      kind == :other ->
+        {:error, BodyType.refused()}
+
+      BodyType.coded?(request.headers) ->
+        {:error, BodyType.coding_refused()}
+
+      true ->
+        with {:ok, bytes} <- Inside.read(request) do
+          cond do
+            Binary.size(bytes) == 0 -> if (required?(info)), do: json(bytes, note, t), else: {:ok, nil}
+
+            kind == :unsaid -> {:error, BodyType.refused()}
+
+            true ->
+              # `null` counts as absent for a T?, unless T itself reads null.
+              case json(bytes, note, t) do
+                {:error, _} when info.optional and null?(bytes) -> {:ok, nil}
+                read -> read
+              end
+          end
+        end
+    end
+  end
+
+  fn null?(bytes: Binary) :: Bool do
+    let text = Binary.to_string(bytes)
+    let read: Result(Json.Value, DecodeError) = if (text != nil and String.trim(text) == "null") do
+      Json.decode(Json.Value, bytes)
+    else
+      {:ok, {:bool, false}}
+    end
+
+    read == {:ok, :null}
+  end
+
+  fn json(bytes: Binary, note: Neko.Body, type t) :: Read(t) when t: Decode, t: Encode do
+    let read = case note.unknown do
+      :refused -> StrictDecoder.decoded(t, bytes, note.ignored)
+      :ignored -> Json.decode(t, bytes)
+    end
+
+    with {:ok, value} <- decoded(read, fn -> Shape.of(t) end) do
+      case Validator.faults(value) do
+        [] -> {:ok, value}
+
+        faults ->
+          let shape = Shape.of(t)
+
+          {:error, Problem.invalid(List.map(faults, fn fault -> told(fault, shape) end))}
+      end
+    end
+  end
+
+  pub fn said(text: String, type t) :: Result(t, String) when t: Decode, t: Encode do
+    case Json.decode(t, text) do
+      {:ok, value} ->
+        case Validator.faults(value) do
+          [] ->
+            {:ok, value}
+
+          [first | _] ->
+            let fault = told(first, Shape.of(t))
+
+            {:error, "#{fault.path} #{fault.message}"}
+        end
+
+      {:error, error} when error.kind == :data ->
+        {:error, String.trim("#{DecodeError.place(error)} #{Hidden.message(error, Shape.of(t))}")}
+
+      {:error, _} -> {:error, "it is not JSON"}
+    end
+  end
+
+  pub fn octets(octets: Binary, type t) :: Result(t, DecodeError) when t: Decode do
+    var decoder = TextDecoder.of_octets(octets)
+
+    Decode.decode(&decoder)
+  end
+
+  fn told(fault: Validator.Fault, shape: Shape) :: FieldFault do
+    let {path, message} = fault
+    let place = DecodeError.place(%DecodeError{path: WrittenPath.of(shape, path), reason: :unknown_key})
+
+    %FieldFault{place: "body", path: place, message: message}
+  end
+
+  fn decoded(result: Result(t, DecodeError), shape: () -> Shape) :: Result(t, Response.Raw) do
+    case result do
+      {:ok, value} ->
+        {:ok, value}
+
+      {:error, error} when error.kind == :data ->
+        {:error, Problem.undecoded("body", DecodeError.place(error), Hidden.message(error, shape()))}
+
+      {:error, _} -> {:error, Problem.response(400, "malformed")}
+    end
+  end
+
+  fn converted(text: String?, type t) :: Result(t?, DecodeError) when t: Decode do
+    if (text == nil) do
+      {:ok, nil}
+    else
+      var decoder = TextDecoder.new(text)
+      let value: Result(t, DecodeError) = Decode.decode(&decoder)
+
+      case value do
+        {:ok, read} -> {:ok, read}
+        {:error, error} -> {:error, error}
+      end
+    end
+  end
+
+  fn required?(info: ParamInfo) :: Bool, do: not info.optional and info.default == nil
+end

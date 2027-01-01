@@ -1,0 +1,202 @@
+from neko.providers import { Holding }
+from neko.serving import { Limits, Proxy }
+from neko.watching import { Watch, Watching }
+from neko.security import { CookieKeys, Cors }
+from neko.tracing import { Background, Tracing }
+from neko.routing import { Asked, Route, RoutePath, RouteTable, RouteTree }
+
+# The routes of a program, ready to answer.
+mod App do
+  pub type Found = {:route, [Route], [{String, String}]} | {:methods, [String]} | :none
+
+  pub struct
+    title: String,
+    routes: [Route],
+    tree: RouteTree,
+    limits: Limits,
+    # Takes the milliseconds it may use, or 0 for no limit.
+    close: (Int) -> :ok,
+    holding: Pid(Holding.Message),
+    middlewares: [Middleware] = [],
+    # nil when no page of another origin may read the answers.
+    cors: Cors? = nil,
+    compress: Bool = false,
+    # Whose forwarding headers are believed, or nil for nobody.
+    proxy: Proxy? = nil,
+    cookie_keys: CookieKeys? = nil,
+    # Whether some route asks for an ETag.
+    tags: Bool = false,
+    # Whether a shared cache may keep some answer.
+    shares: Bool = false,
+    headers: [{String, String}] = [],
+    hsts_days: Int? = nil,
+    # Whether any route or middleware may ask for the client address.
+    tells_client: Bool = false,
+    tracing: [Tracing] = [],
+    background: [Background] = [],
+    watching: [Watching] = [],
+    sides: [{String, App}] = []
+
+  # Asking the system for the peer has a cost.
+  pub fn asks_peer?(app: App) :: Bool do
+    app.tells_client or app.proxy != nil or List.length(app.middlewares) > 0
+  end
+
+  # `close` runs after the last request. The error lists every wrong or duplicate route.
+  pub fn new(title: String, routes: [Route], limits: Limits, close: () -> :ok) :: Result(App, [String]) do
+    let {tree, faults} = added(routes, RouteTree.new(), [])
+
+    if (faults == []) do
+      let holding = Holding.start()
+
+      {
+        :ok,
+        %App{
+          title: title,
+          routes: RouteTable.sorted(routes),
+          tree: tree,
+          limits: limits,
+          holding: holding,
+          tells_client: List.any?(routes, fn route -> List.length(route.middlewares) > 0 or tells?(route) end),
+          close: fn left ->
+            Holding.emptied(holding, left)
+            close()
+          end
+        }
+      }
+    else
+      {:error, List.reverse(faults)}
+    end
+  end
+
+  pub fn closing(app: App, close: () -> :ok) :: App do
+    let before = app.close
+
+    %App{
+      app | close: fn left ->
+        before(left)
+        close()
+      end
+    }
+  end
+
+  pub fn traced(app: App, teller: Tracing.Teller, trust: Tracing.Trust = :nobody) :: App do
+    let tracing = Tracing.of(teller, trust)
+
+    known(app, tracing.teller)
+    %App{app | tracing: [tracing], close: Tracing.closing(tracing, app.close)}
+  end
+
+  pub fn known(app: App, teller: Tracing.Teller?) :: :ok do
+    List.each(app.background, fn one -> Background.told(one, teller) end)
+  end
+
+  # Logs each request and each route that breaks, here and in the apps beside it. Call `traced` first.
+  pub fn watched(app: App, watch: Watch) :: App do
+    let guarded = case app.tracing do
+      [tracing | _] -> Watch.guarded(watch, tracing.teller)
+      [] -> watch
+    end
+    let own = Watching.of(guarded, app.routes)
+    let sides = List.map(app.sides, fn one ->
+      let {name, side} = one
+
+      {name, %App{side | watching: [Watching.of(guarded, side.routes)], limits: %Limits{side.limits | tells: true}}}
+    end)
+
+    Watching.warned([own | List.flat_map(sides, fn one ->
+      let {_, side} = one
+
+      side.watching
+    end)])
+    %App{app | watching: [own], sides: sides, limits: %Limits{app.limits | tells: true}}
+  end
+
+  pub fn middleware(app: App, middleware: Middleware) :: App do
+    %App{app | middlewares: [middleware | app.middlewares]}
+  end
+
+  fn added(routes: [Route], tree: RouteTree, sink faults: [String]) :: {RouteTree, [String]} do
+    case routes do
+      [] -> {tree, faults}
+
+      [route | rest] ->
+        case one_more(tree, route) do
+          {:ok, more} -> added(rest, more, faults)
+          {:error, found} -> added(rest, tree, List.reverse_onto(found, faults))
+        end
+    end
+  end
+
+  fn one_more(tree: RouteTree, route: Route) :: Result(RouteTree, [String]) do
+    with {:ok, path} <- parsed(route) do
+      case Route.faults(route, path) do
+        [] when Route.folder(route) != nil ->
+          with {:ok, own} <- parsed(%Route{route | path: Route.folder_path(route)}),
+               {:ok, more} <- placed(tree, own, route) do
+            placed(more, path, route)
+          end
+
+        [] ->
+          placed(tree, path, route)
+
+        faults ->
+          {:error, faults}
+      end
+    end
+  end
+
+  fn parsed(route: Route) :: Result(RoutePath, [String]) do
+    case {Route.prefix_faults(route), RoutePath.parse(route.path)} do
+      {[], {:ok, path}} -> {:ok, path}
+      {[], {:error, why}} -> {:error, ["#{Route.show(route)}: #{why}"]}
+      {faults, _} -> {:error, faults}
+    end
+  end
+
+  fn placed(tree: RouteTree, path: RoutePath, route: Route) :: Result(RouteTree, [String]) do
+    case RouteTree.add(tree, path, route) do
+      {:ok, more} -> {:ok, more}
+      {:error, first} -> {:error, [same(route, first)]}
+    end
+  end
+
+  fn same(route: Route, first: Route) :: String do
+    case {Route.folder(route), Route.folder(first)} do
+      {nil, nil} -> "#{Route.show(route)} is the same route as #{Route.show(first)}"
+      {nil, _} -> same(first, route)
+      {_, nil} -> "folders: #{Route.folder_path(route)} is also the route #{Route.owner(first)}"
+      {_, other} -> "folders: #{Route.folder_path(route)} is also the folder #{other}"
+    end
+  end
+
+  fn tells?(route: Route) :: Bool do
+    List.any?(route.seen, fn one -> List.member?(["client", "request"], one.place) end)
+  end
+
+  # GET also answers HEAD.
+  pub fn find(app: App, method: String, asked: Asked) :: Found do
+    case RouteTree.found(app.tree, if (method == "HEAD"), do: "GET", else: method, asked) do
+      {held, names} ->
+        {:route, held, names}
+
+      nil ->
+        case methods(app, asked) do
+          [] -> :none
+          methods -> {:methods, methods}
+        end
+    end
+  end
+
+  pub fn methods(app: App, asked: Asked) :: [String] do
+    case RouteTree.methods(app.tree, asked) do
+      [] ->
+        []
+
+      written ->
+        let head = if (List.member?(written, "GET")), do: ["HEAD"], else: []
+
+        List.sort(["OPTIONS" | head ++ written], fn a, b -> String.before?(a, b) end)
+    end
+  end
+end

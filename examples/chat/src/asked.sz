@@ -1,0 +1,10 @@
+from neko import { Neko }
+from std.codec import { Decode, Encode }
+
+# What the page says in a room. The server knows who speaks.
+mod Asked do
+  @Neko.example(%{words: "Hello"})
+  pub struct @Neko.rule(min_length: 1, max_length: 1000)
+    words: String
+  derive Encode, Decode
+end

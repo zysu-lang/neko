@@ -1,0 +1,326 @@
+from std.net import { Ip }
+from neko.tracing import { Tracing }
+from neko.streams import { Later, Parts }
+from neko.watching import { Passed, Watching }
+from neko.bodies import { BodySource, KeptBody }
+from neko.parameters import { Pairs, Percent, Precondition }
+from neko.routing import { Asked, Problem, Route, RoutePath }
+from neko import { App, Inside, Middleware, Request, Response, Shaped }
+from neko.security import { Challenge, CookieKeys, Cors, Hsts, Origin }
+
+mod Dispatch do
+  pub struct Incoming do
+    method: String
+    path: String
+    query: String = ""
+    host: String = ""
+    scheme: String = "http"
+    peer: Ip.Address? = nil
+    upgrades: Bool = false
+    headers: [{String, String}] = []
+  end
+
+  pub struct Answer(source) do
+    response: Response.Raw
+    source: source
+    later: [Later] = []
+    route: String = ""
+    trace: [Tracing.Open] = []
+    # In nanoseconds, or 0 without `watch:`.
+    began: Int = 0
+    quiet_ms: Int? = nil
+    passed: [Passed] = []
+  end
+
+  pub fn answer(app: App, incoming: Incoming, source: s) :: Answer(s) when s: BodySource do
+    case app.tracing do
+      [] ->
+        shared(app, incoming, source, [])
+
+      [tracing | _] ->
+        let proxied = by_proxy?(app, incoming)
+        let span = Tracing.begun(tracing, incoming.method, incoming.scheme, incoming.headers, proxied)
+
+        Tracing.entered(span)
+        let began = if (List.length(app.watching) > 0), do: Watching.now(), else: 0
+        let answered = shared(app, incoming, source, Tracing.lent(span))
+
+        %Answer{
+          answered | trace: [span],
+          began: began,
+          response: Watching.numbered(app.watching, [span], answered.response)
+        }
+    end
+  end
+
+  fn by_proxy?(app: App, incoming: Incoming) :: Bool do
+    let proxy = app.proxy
+    let peer = incoming.peer
+
+    proxy != nil and peer != nil and Proxy.trusted?(proxy, peer)
+  end
+
+  # CORS headers go on every answer, outside everything else.
+  fn shared(app: App, incoming: Incoming, source: s, trace: [Tracing.Open]) :: Answer(s) when s: BodySource do
+    case app.cors do
+      nil -> understood(app, incoming, source, trace)
+
+      cors ->
+        case preflight(app, cors, incoming) do
+          nil ->
+            let answered = understood(app, incoming, source, trace)
+
+            %Answer{answered | response: Cors.shared(cors, answered.response, incoming.headers)}
+
+          answer -> %Answer{response: answer, source: source}
+        end
+    end
+  end
+
+  # A preflight carries no credentials, so it is answered before any middleware.
+  fn preflight(app: App, cors: Cors, incoming: Incoming) :: Response.Raw? do
+    case {Cors.asked(incoming.method, incoming.headers), Asked.of(incoming.path)} do
+      {method, {:ok, path}} when method != nil ->
+        let route = case App.find(app, method, path) do
+          {:route, [found | _], _} -> found
+          _ -> nil
+        end
+
+        case App.methods(app, path) do
+          [] -> nil
+          methods -> Cors.preflight(cors, methods, route, incoming.headers)
+        end
+
+      _ -> nil
+    end
+  end
+
+  fn understood(app: App, incoming: Incoming, source: s, trace: [Tracing.Open]) :: Answer(s) when s: BodySource do
+    let query = Pairs.query(incoming.query)
+    let inside = %Inside{holding: app.holding, cookie_keys: app.cookie_keys, trace: trace, upgrades: incoming.upgrades}
+    let request = %Request{request(incoming, query, asker(app, incoming)) | inside: [inside]}
+
+    let stays = Hsts.wanted(app.hsts_days, request)
+    let inner = fn given: Request, kept: KeptBody.Kept(s) ->
+      if (query == {:error, :bad_escape}), do: {malformed(), kept}, else: found(app, given, kept)
+    end
+
+    # Stack used here stays with every idle connection, so nothing is called without a middleware.
+    let {response, left} = case app.middlewares do
+      [] -> inner(request, KeptBody.of(source))
+      all -> Middleware.answer(all, request, KeptBody.of(source), app.limits, inner)
+    end
+
+    let signed = Response.sendable(CookieKeys.finished(app.cookie_keys, response))
+    let sendable = Shaped.answer(app.limits.on_problem, signed)
+    let finished = Challenge.completed(sendable, [], [], app.title)
+    let asked = app.tags or app.shares or stays != nil or app.headers != []
+    let whole = if (asked), do: extras(app, finished, stays, incoming.headers), else: finished
+
+    KeptBody.dropped(left)
+
+    if (whole.goes_on) do
+      let {head, later} = going(whole, left.later, zips?(app, whole, left), incoming.headers)
+
+      %Answer{
+        response: head,
+        source: left.source,
+        later: later,
+        route: left.route,
+        passed: left.passed,
+        quiet_ms: left.quiet_ms
+      }
+    else
+      Later.dropped(left.later)
+      let sent = if (compresses?(app, left.compress)), do: Compression.coded(whole, incoming.headers), else: whole
+
+      %Answer{response: sent, source: left.source, route: left.route, passed: left.passed, quiet_ms: left.quiet_ms}
+    end
+  end
+
+  fn extras(app: App, sink response: Response.Raw, stays: Int?, headers: [{String, String}]) :: Response.Raw do
+    let mine = Compression.own_tags(headers)
+    let tagged = if (app.tags), do: EntityTag.made(response, mine), else: response
+
+    let own = Fixed.added(if (app.shares), do: Fixed.own(tagged), else: tagged, app.headers)
+
+    if (stays == nil), do: own, else: Hsts.told(stays, own)
+  end
+
+  # An open gzip holds 430 KB, so only a stream that asks for it gets one. A file is known to end.
+  fn zips?(app: App, head: Response.Raw, left: KeptBody.Kept(s)) :: Bool do
+    case left.later do
+      [{:parts, parts} | _] when parts.file ->
+        compresses?(app, left.compress) and head.status == 200 and
+          Compression.text?(Request.find(head.headers, "content-type"))
+
+      _ -> left.compress == true
+    end
+  end
+
+  fn going(
+    sink head: Response.Raw,
+    later: [Later],
+    compress: Bool,
+    headers: [{String, String}]
+  ) :: {Response.Raw, [Later]} do
+    case later do
+      [{:parts, parts} | _] when compress ->
+        let {coded, zipped} = Compression.beginning(head, headers)
+
+        {coded, [{:parts, %Parts{parts | zipped: zipped}}]}
+
+      other -> {head, other}
+    end
+  end
+
+  fn compresses?(app: App, said: Bool?) :: Bool, do: if (said == nil), do: app.compress, else: said
+
+  fn malformed() :: Response.Raw, do: Problem.response(400, "malformed")
+
+  fn found(
+    app: App,
+    request: Request,
+    source: KeptBody.Kept(s)
+  ) :: {Response.Raw, KeptBody.Kept(s)} when s: BodySource do
+    case Asked.of(request.path) do
+      {:ok, path} -> routed(app, App.find(app, request.method, path), request, source)
+      {:error, :bad_escape} -> {if (of_folder?(app, request.path)), do: Problem.not_found(), else: malformed(), source}
+    end
+  end
+
+  fn of_folder?(app: App, path: String) :: Bool do
+    let names = List.map(RoutePath.split(path), fn piece ->
+      case Percent.decoded(piece) do
+        {:ok, text} -> text
+        {:error, _} -> "?"
+      end
+    end)
+
+    case App.find(app, "GET", %Asked{pieces: names}) do
+      {:route, [route | _], _} -> Route.folder(route) != nil
+      _ -> false
+    end
+  end
+
+  fn asker(app: App, incoming: Incoming) :: Proxy.Asker do
+    let said = %Proxy.Asker{address: incoming.peer, scheme: incoming.scheme, host: incoming.host}
+
+    case app.proxy do
+      nil -> said
+      proxy -> Proxy.asker(proxy, said, incoming.headers)
+    end
+  end
+
+  fn request(incoming: Incoming, query: Result([Pairs.Pair], :bad_escape), asker: Proxy.Asker) :: Request do
+    let pairs = case query do
+      {:ok, found} -> found
+      {:error, _} -> []
+    end
+
+    %Request{
+      method: incoming.method,
+      path: incoming.path,
+      query: pairs,
+      raw_query: incoming.query,
+      headers: incoming.headers,
+      host: asker.host,
+      scheme: asker.scheme,
+      client: asker.address
+    }
+  end
+
+  fn routed(
+    app: App,
+    found: App.Found,
+    request: Request,
+    source: KeptBody.Kept(s)
+  ) :: {Response.Raw, KeptBody.Kept(s)} when s: BodySource do
+    case found do
+      {:route, [route | _], names} -> run(app, route, %Request{request | names: names, route: route.path}, source)
+      {:methods, methods} -> {other_method(request.method, String.join(methods, ", ")), source}
+      _ -> {Problem.not_found(), source}
+    end
+  end
+
+  fn run(
+    app: App,
+    route: Route,
+    asked: Request,
+    source: KeptBody.Kept(s)
+  ) :: {Response.Raw, KeptBody.Kept(s)} when s: BodySource do
+    let kept = %KeptBody.Kept{
+      KeptBody.compressing(source, route.compress) | route: route.path,
+      quiet_ms: route.quiet_ms
+    }
+    let request = if (route.quiet_ms == nil), do: asked, else: Inside.quiet(asked)
+    let known = if (compresses?(app, route.compress)) do
+      %Request{request | headers: Compression.own_tags(request.headers)}
+    else
+      request
+    end
+    let own = Shaped.on_route(app.limits.on_problem, route.path)
+    let {response, left} = case route.middlewares do
+      [] ->
+        noted(app, route, checked(app, route, known, kept))
+
+      all ->
+        let limits = if (own == nil), do: app.limits, else: %Limits{app.limits | on_problem: own}
+
+        Middleware.answer(all, known, kept, limits, fn given, kept ->
+          noted(app, route, checked(app, route, given, kept))
+        end)
+    end
+
+    let shaped = Shaped.answer(own, Response.sendable(response))
+    let sent = Challenge.completed(shaped, route.seen, request.headers, app.title)
+
+    {if (route.headers == [] and route.cached == []), do: sent, else: Fixed.given(sent, route), left}
+  end
+
+  fn noted(
+    app: App,
+    route: Route,
+    answered: {Response.Raw, KeptBody.Kept(s)}
+  ) :: {Response.Raw, KeptBody.Kept(s)} when s: BodySource do
+    let {response, kept} = answered
+
+    if (Watching.keeps?(app.watching, route)) do
+      let broken = List.any?(kept.passed, fn one -> one.broken end)
+      let asked = case kept.body do
+        {:ok, bytes} -> [bytes]
+        _ -> []
+      end
+      let passed = %Passed{asked: asked, given: [response], broken: broken, problem: response.problem}
+
+      {response, %KeptBody.Kept{kept | passed: [passed]}}
+    else
+      {response, kept}
+    end
+  end
+
+  fn checked(
+    app: App,
+    route: Route,
+    given: Request,
+    kept: KeptBody.Kept(s)
+  ) :: {Response.Raw, KeptBody.Kept(s)} when s: BodySource do
+    case Precondition.judged(route, given) do
+      _ when Route.guards_origin?(route) and not Origin.trusted?(given, app.cors) ->
+        {Problem.refused(:forbidden), kept}
+
+      _ when route.kind == :socket and not Inside.of(given).upgrades ->
+        {Response.with_header(Problem.response(426, "upgrade_required"), "upgrade", "websocket"), kept}
+
+      nil -> {Precondition.response(), kept}
+
+      judged -> Runner.answer(route, judged, app.limits, kept)
+    end
+  end
+
+  fn other_method(method: String, allowed: String) :: Response.Raw do
+    let response = if (method == "OPTIONS"), do: Bare.empty(204), else: Problem.response(405, "method_not_allowed")
+
+    Response.with_header(response, "allow", allowed)
+  end
+end

@@ -1,0 +1,75 @@
+# Sessions in memory. They end with the program, and other servers do not see them.
+mod MemorySessions do
+  pub type Message =
+    | {:add, KeptSession}
+    | {:find, String, Reply(KeptSession?)}
+    | {:seen, String, Int}
+    | {:remove, String}
+    | {:remove_all, String}
+    | {:remove_old, Int, Int}
+    | :close
+
+  pub struct keeper: Pid(Message)
+
+  pub fn open() :: MemorySessions do
+    let keeper = spawn fn -> keeping(Map.new()) end
+
+    %MemorySessions{keeper: keeper}
+  end
+
+  pub fn told(store: MemorySessions, sink message: Message) :: Result(:ok, String) do
+    send store.keeper, message
+    {:ok, :ok}
+  end
+
+  fn keeping(sink all: %{String => KeptSession}) :: :ok receives Message do
+    receive do
+      {:add, session} ->
+        let id = copy session.id
+
+        keeping(Map.put(all, id, session))
+
+      {:find, id, asker} ->
+        reply asker, Map.get(all, id)
+        keeping(all)
+
+      {:seen, id, at} ->
+        case Map.get(all, id) do
+          nil -> keeping(all)
+          session -> keeping(Map.put(all, id, %KeptSession{session | seen_at: at}))
+        end
+
+      {:remove, id} ->
+        keeping(Map.delete(all, id))
+
+      {:remove_all, who} ->
+        keeping(Map.filter(all, fn _, session -> session.who != who end))
+
+      {:remove_old, begun, seen} ->
+        keeping(Map.filter(all, fn _, session -> session.begun_at >= begun and session.seen_at >= seen end))
+
+      :close -> :ok
+    end
+  end
+end
+
+impl SessionStore, for: MemorySessions do
+  pub fn add(store, session), do: MemorySessions.told(store, {:add, session})
+
+  pub fn find(store, id) do
+    case try_call(store.keeper, fn asker -> {:find, id, asker} end) do
+      {:ok, found} -> {:ok, found}
+      {:error, why} -> {:error, "their process ended with #{why}"}
+    end
+  end
+
+  pub fn seen(store, id, at), do: MemorySessions.told(store, {:seen, id, at})
+
+  pub fn remove(store, id), do: MemorySessions.told(store, {:remove, id})
+
+  pub fn remove_all(store, who), do: MemorySessions.told(store, {:remove_all, who})
+
+  pub fn remove_old(store, begun_before, seen_before) do
+    MemorySessions.told(store, {:remove_old, begun_before, seen_before})
+  end
+end

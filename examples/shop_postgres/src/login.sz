@@ -1,0 +1,10 @@
+from neko import { Neko }
+from std.codec import { Decode, Encode }
+
+mod Login do
+  pub struct
+    name: String,
+    @Neko.rule(max_length: 200)
+    hidden password: String
+  derive Encode, Decode
+end

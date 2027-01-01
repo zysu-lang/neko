@@ -1,0 +1,16 @@
+# Where sessions are kept. Neko decides when one is over. The text of an error only goes to the log.
+protocol SessionStore do
+  fn add(store: self, session: KeptSession) :: Result(:ok, String)
+
+  fn find(store: self, id: String) :: Result(KeptSession?, String)
+
+  # Must not bring back a session that was removed.
+  fn seen(store: self, id: String, at: Int) :: Result(:ok, String)
+
+  fn remove(store: self, id: String) :: Result(:ok, String)
+
+  fn remove_all(store: self, who: String) :: Result(:ok, String)
+
+  # Removes what began before the first time, or was last used before the second.
+  fn remove_old(store: self, begun_before: Int, seen_before: Int) :: Result(:ok, String)
+end

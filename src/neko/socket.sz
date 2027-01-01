@@ -1,0 +1,117 @@
+from std.text import { Json }
+from neko.serving import { Log }
+from std.codec import { Encode }
+from neko.schemas import { Shape }
+from std.os import { Clock, Mailbox }
+from neko.security import { SetCookie }
+from neko.streams import { Spoken, Wire }
+
+# The other end of a @Neko.socket route. Any process that has it may write to it.
+mod Socket do
+  pub type Event(asked) = {:said, asked} | :closed
+
+  # What the page sent, unparsed, as an Asked for a proxy. `text` says whether it came as text.
+  pub struct Raw do
+    octets: Binary
+    text: Bool
+  end
+
+  # :slow when the client did not read in time.
+  pub type PushError = :slow | :closed
+
+  # Both sides speak JSON. An Asked of Binary receives octets.
+  pub struct Socket(asked, news) do
+    wire: Wire
+  end
+
+  # Does not wait. A client with 1 MiB unread is disconnected, and words to one that left are dropped. The function
+  # hears :closed for both.
+  pub fn say(socket: Socket(asked, news), words: news) :: :ok when news: Encode do
+    case Json.encode(words) do
+      {:ok, text} -> written(socket, {:text, text})
+      {:error, why} -> Log.error("a message to a socket was not sent: #{why}")
+    end
+  end
+
+  # Sends octets as they are. A page needs `binaryType = "arraybuffer"`.
+  pub fn say_octets(socket: Socket(asked, news), octets: Binary) :: :ok, do: written(socket, {:octets, copy octets})
+
+  # Waits for room, so a fast source does not fill the queue. On an error nothing was sent and the socket stays
+  # open. The function hears nothing while it waits. `within_ms: -1` has no limit.
+  pub fn push_octets(socket: Socket(asked, news), octets: Binary, within_ms: Int = 10000) :: Result(:ok, PushError) do
+    let until = if (within_ms < 0), do: nil, else: now() + within_ms
+
+    pushed(socket.wire, {:octets, copy octets}, until, 1)
+  end
+
+  # The queue of std does not say when it has room, so this polls, more slowly each time.
+  fn pushed(wire: Wire, words: Wire.Words, until: Int?, rest: Int) :: Result(:ok, PushError) do
+    let write = wire.write
+    let left = if (until == nil), do: rest, else: until - now()
+
+    case write(words) do
+      {:ok, _} -> {:ok, :ok}
+
+      {:error, :closed} -> {:error, :closed}
+
+      {:error, :full} when left <= 0 -> {:error, :slow}
+
+      {:error, :full} ->
+        rested(Int.min(left, rest))
+        pushed(wire, words, until, Int.min(rest * 2, 20))
+    end
+  end
+
+  fn rested(ms: Int) :: :ok do
+    let quiet: Mailbox(Bool) = Mailbox.open()
+    let _ = Mailbox.take(quiet, ms)
+
+    Mailbox.close(quiet)
+  end
+
+  fn now() :: Int, do: Clock.monotonic_ns() / 1000000
+
+  fn written(socket: Socket(asked, news), sink words: Wire.Words) :: :ok do
+    let write = socket.wire.write
+
+    case write(words) do
+      {:error, :full} -> close(socket, code: 1008, reason: "too much waits for you")
+      _ -> :ok
+    end
+  end
+
+  pub fn subprotocol(socket: Socket(asked, news)) :: String? do
+    if (socket.wire.subprotocol == ""), do: nil, else: copy socket.wire.subprotocol
+  end
+
+  pub fn protocol_faults(protocols: [String]) :: [String] do
+    let bad = List.filter(protocols, fn one -> not SetCookie.token?(one) end)
+    let told = List.map(bad, fn one -> "protocols: \"#{one}\" is not a name for a protocol" end)
+
+    if (List.length(List.uniq(protocols)) == List.length(protocols)) do
+      told
+    else
+      ["protocols: a name is there twice" | told]
+    end
+  end
+
+  # Closes after what was already written. Codes of a program are 4000 to 4999. It also closes by itself, with 1000,
+  # when the function ends.
+  pub fn close(socket: Socket(asked, news), code: Int = 1000, reason: String = "") :: :ok do
+    let close = socket.wire.close
+
+    close(code, reason)
+  end
+end
+
+protocol Conversed do
+  fn asked(type self) :: Shape
+
+  fn news(type self) :: Shape
+end
+
+impl Conversed, for: Socket(asked, news) when asked: Spoken do
+  pub fn asked(type self), do: Spoken.shape(asked)
+
+  pub fn news(type self), do: Shape.of(news)
+end

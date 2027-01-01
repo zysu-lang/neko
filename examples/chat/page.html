@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Chat</title>
+<style>
+  body { font: 16px/1.5 system-ui; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; color-scheme: light dark; }
+  form:not([hidden]) { display: flex; gap: .5rem; flex-wrap: wrap; margin: 1rem 0; }
+  [hidden] { display: none; }
+  input, button { font: inherit; padding: .4rem .6rem; }
+  input[name=words] { flex: 1; }
+  img { display: block; max-width: 100%; max-height: 20rem; }
+  ul { list-style: none; padding: 0; }
+</style>
+<h1>Chat</h1>
+<form id="door">
+  <label>Name <input name="who" required maxlength="30"></label>
+  <label>Room <input name="room" required value="kitchen"></label>
+  <button>Enter</button>
+</form>
+<main hidden>
+  <p id="here" role="status"></p>
+  <ul id="talk" aria-live="polite"></ul>
+  <form id="say">
+    <input name="words" aria-label="What to say" required maxlength="1000" autocomplete="off">
+    <button>Say</button>
+  </form>
+  <form id="send">
+    <input name="photo" type="file" accept="image/jpeg" aria-label="A photo" required>
+    <button>Send the photo</button>
+  </form>
+  <p id="wrong" role="alert"></p>
+</main>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+let who, room, socket;
+
+// A line of the talk. A text never becomes HTML.
+function line(name, what) {
+  const item = document.createElement("li");
+  const strong = document.createElement("strong");
+  strong.textContent = name;
+  item.append(strong, " ", what);
+  $("talk").append(item);
+  item.scrollIntoView();
+}
+
+const heard = {
+  here: ({ value }) => { $("here").textContent = `Here: ${value.join(", ")}`; },
+  said: ({ who, words }) => line(who, words),
+  photo: ({ who, address, size }) => {
+    line(who, `sent a photo of ${(size / 1000).toFixed(1)} KB`);
+    $("talk").lastElementChild.append(Object.assign(new Image(), { src: address, alt: `a photo of ${who}` }));
+  },
+};
+
+$("door").onsubmit = (event) => {
+  event.preventDefault();
+  who = event.target.who.value;
+  room = `/rooms/${encodeURIComponent(event.target.room.value)}`;
+  socket = new WebSocket(`${location.origin.replace("http", "ws")}${room}?who=${encodeURIComponent(who)}`);
+  socket.onmessage = ({ data }) => { const news = JSON.parse(data); heard[news.type](news); };
+  socket.onopen = () => inside(true);
+  // The door is open again, for a socket does not come back by itself.
+  socket.onclose = () => inside(false);
+};
+
+function inside(yes) {
+  $("door").hidden = yes;
+  document.querySelector("main").hidden = !yes;
+}
+
+$("say").onsubmit = (event) => {
+  event.preventDefault();
+  socket.send(JSON.stringify({ words: event.target.words.value }));
+  event.target.reset();
+};
+
+$("send").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const body = new FormData(form);
+  body.append("who", who);
+  const got = await fetch(`${room}/photos`, { method: "POST", body }).catch(() => null);
+  $("wrong").textContent = got?.ok ? "" : `It was not sent: ${got ? (await got.json()).error : "the chat is closed"}`;
+  if (got?.ok) form.reset();
+};
+</script>
+</html>

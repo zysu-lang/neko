@@ -1,0 +1,88 @@
+from neko import { Response }
+from std.io import { File, FileInfo }
+
+# Shows only what a client could open there. File names are escaped.
+mod Listing do
+  type Entry = {String, FileInfo}
+
+  fn most() :: Int, do: 1000
+
+  pub fn page(place: String, path: String, shown: String) :: Response.Raw? do
+    case File.ls_inside(place, if (path == ""), do: ".", else: path) do
+      {:error, _} ->
+        nil
+
+      {:ok, names} ->
+        let seen = List.filter(names, fn name -> not String.starts_with?(name, ".") end)
+        let entries = List.flat_map(List.take(seen, most()), fn name -> entry(place, path, name) end)
+
+        written(shown, path == "", entries, List.length(seen) - most())
+    end
+  end
+
+  # Empty for a link that leads out, and for anything that is not a file or a folder.
+  fn entry(place: String, path: String, name: String) :: [Entry] do
+    let whole = if (path == ""), do: name, else: path <> "/" <> name
+
+    case File.open_inside(place, whole, fn file -> File.info(file) end) do
+      {:ok, info} when info.kind == :file or info.kind == :directory -> [{name, info}]
+      _ -> []
+    end
+  end
+
+  fn written(shown: String, first: Bool, entries: [Entry], left: Int) :: Response.Raw do
+    let title = escaped(shown)
+    let up = if (first), do: "", else: "<li><a href=\"../\">../</a></li>"
+    let more = if (left > 0), do: "<p>#{left} more names are not here.</p>", else: ""
+    let items = String.concat(List.map(entries, fn one -> item(one) end))
+    let head = "<!doctype html><meta charset=\"utf-8\"><title>#{title}</title>"
+    let text = "#{head}<h1>#{title}</h1><ul>#{up}#{items}</ul>#{more}"
+
+    %Response.Raw{
+      status: 200,
+      body: Binary.from_string(text),
+      headers: [
+        {"content-type", "text/html; charset=utf-8"},
+        {"x-content-type-options", "nosniff"},
+        {"content-security-policy", "default-src 'none'"},
+        {"cache-control", "no-cache"}
+      ]
+    }
+  end
+
+  # The ./ keeps a name such as javascript:x from being read as an address.
+  fn item(entry: Entry) :: String do
+    let {name, info} = entry
+    let folder = info.kind == :directory
+    let ending = if (folder), do: "/", else: ""
+    let size = if (folder), do: "", else: " #{info.size}"
+
+    "<li><a href=\"./#{coded(name)}#{ending}\">#{escaped(name)}#{ending}</a>#{size}</li>"
+  end
+
+  fn escaped(text: String) :: String do
+    let signs = [{"&", "&amp;"}, {"<", "&lt;"}, {">", "&gt;"}, {"\"", "&quot;"}, {"'", "&#39;"}]
+
+    List.reduce(signs, copy text, fn one, done ->
+      let {sign, safe} = one
+
+      String.replace(done, sign, safe)
+    end)
+  end
+
+  # RFC 3986, 2.3.
+  fn coded(name: String) :: String do
+    String.concat(List.map(List.range(0, String.byte_size(name)), fn at ->
+      let byte = String.byte_at(name, at)
+
+      if (plain?(byte)), do: String.from_byte(byte), else: "%" <> digit(byte >>> 4) <> digit(byte &&& 15)
+    end))
+  end
+
+  fn plain?(byte: Int) :: Bool do
+    Int.between?(byte, 48, 57) or Int.between?(byte, 65, 90) or Int.between?(byte, 97, 122) or
+      List.member?([45, 46, 95, 126], byte)
+  end
+
+  fn digit(value: Int) :: String, do: String.slice("0123456789ABCDEF", value, 1)
+end

@@ -1,0 +1,135 @@
+from neko.routing import { Problem }
+from neko.tracing import { Tracing }
+from neko.bodies import { BodySource }
+from std.os import { Isolated, Mailbox, Processes }
+from neko.serving import { Bare, Broken, Limits, Log }
+
+# Middlewares run in a process apart from the route, so `next` gives what the client would get, also the 500 of a
+# route that died. The route then runs in the connection process, which waits for it.
+mod Middleware do
+  pub type Next = (Request) -> Response.Raw
+
+  # May change the request or the response, or answer without calling `next`. Calling it twice runs the inside
+  # twice.
+  # A middleware that dies or is too slow gives a 500 or a 503, and the others of the same list, in the same
+  # process, do not see it. One that never yields is abandoned: the client gets a 503 and, in HTTP/1.1, the
+  # connection closes.
+  pub type Middleware = (Request, Next) -> Response.Raw
+
+  pub fn answer(
+    middlewares: [Middleware],
+    request: Request,
+    sink source: s,
+    limits: Limits,
+    inner: (Request, s) -> {Response.Raw, s}
+  ) :: {Response.Raw, s} when s: BodySource do
+    let own = limits.on_problem
+
+    case middlewares do
+      [] ->
+        shaped(own, inner(request, source))
+
+      _ ->
+        let path = request.path
+        let {outcome, left, words} = Isolated.told(
+          limits.run_ms,
+          source,
+          fn door ->
+            let mine = %Own{read: fn -> read(door, limits.body_bytes) end, trace: Inside.of(request).trace, shape: own}
+            let last = fn given: Request -> Isolated.outside(door, fn kept -> shaped(own, inner(given, kept)) end) end
+
+            passed(middlewares, last, mine, request)
+          end,
+          fn kept -> left_behind(path, own, kept) end
+        )
+        let response = case outcome do
+          {:done, given} -> given
+          {:ended, why} -> Broken.answer(limits, why, words)
+          :late -> late()
+        end
+
+        {Shaped.answer(own, response), left}
+    end
+  end
+
+  fn shaped(own: Shaped.Own?, answered: {Response.Raw, s}) :: {Response.Raw, s} do
+    let {response, left} = answered
+
+    {Shaped.answer(own, response), left}
+  end
+
+  # Asked through `next`, which no route has.
+  pub type Wanted = {:body, Pid(Inside.Body)} | {:span, Pid(Tracing.Open)}
+
+  struct Own do
+    read: () -> Inside.Body
+    trace: [Tracing.Open]
+    shape: Shaped.Own?
+  end
+
+  # All of the body, in memory. The route can still read it.
+  pub fn body(next: Next) :: Result(Binary, Response.Raw) do
+    let held: Mailbox(Inside.Body) = Mailbox.open()
+    let _ = next(asking({:body, Mailbox.pid(held)}))
+    let given = Mailbox.take(held, 0)
+
+    Mailbox.close(held)
+    case given do
+      {:value, body} -> body
+      :empty -> {:ok, Binary.new(0)}
+    end
+  end
+
+  pub fn span(next: Next) :: Tracing.Open do
+    let held: Mailbox(Tracing.Open) = Mailbox.open()
+    let _ = next(asking({:span, Mailbox.pid(held)}))
+    let given = Mailbox.take(held, 0)
+
+    Mailbox.close(held)
+    case given do
+      {:value, span} -> span
+      :empty -> Tracing.span([])
+    end
+  end
+
+  fn asking(wanted: Wanted) :: Request, do: %Request{method: "", path: "", inside: [%Inside{wanted: wanted}]}
+
+  fn passed(middlewares: [Middleware], last: Next, own: Own, request: Request) :: Response.Raw do
+    case middlewares do
+      [] -> last(request)
+      [first | rest] -> Shaped.answer(own.shape, first(request, fn given -> gone_on(rest, last, own, given) end))
+    end
+  end
+
+  fn gone_on(rest: [Middleware], last: Next, own: Own, given: Request) :: Response.Raw do
+    case given.inside do
+      [%Inside{wanted: {:body, asker}} | _] ->
+        let read = own.read
+
+        Processes.post(asker, read())
+        Bare.empty(204)
+
+      [%Inside{wanted: {:span, asker}} | _] ->
+        Processes.post(asker, Tracing.span(own.trace))
+        Bare.empty(204)
+
+      _ -> passed(rest, last, own, given)
+    end
+  end
+
+  fn read(door: Isolated.Door(s), limit: Int) :: Inside.Body when s: BodySource do
+    Isolated.outside(door, fn kept ->
+      let {read, left} = BodySource.read(kept, limit)
+
+      {Inside.body(read), left}
+    end)
+  end
+
+  fn late() :: Response.Raw, do: Problem.response(503, "timeout")
+
+  # Runs in place of the connection process, which is stuck with the middleware.
+  fn left_behind(path: String, own: Shaped.Own?, source: s) :: :ok when s: BodySource do
+    Log.warning("a middleware of #{path} still computes after its limit, so the answer was given without it")
+    BodySource.give_up(source, Shaped.answer(own, late()))
+  end
+end

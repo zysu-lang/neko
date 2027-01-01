@@ -1,0 +1,187 @@
+from neko.serving import { Log }
+from neko.routing import { Problem }
+from std.os import { Mailbox, Processes }
+from std.os.Processes import { ExitReason }
+from neko import { Inside, Neko, Request, Response, Socket }
+from std.net.websocket import { WebSocket, WebSocketConfig }
+from std.net.http import { HttpExchange, HttpStop, HttpWire }
+
+# An open @Neko.socket route. Three processes: the function of the route, the socket that decodes for it, and the
+# connection, whose stack is empty by then. The process that prepared the values stays only if something must be
+# closed at the end.
+mod Talk do
+  # Heard by the process of the route. `t` is the result of the function. :left comes after :done, or alone if the
+  # function died. :alone means that no value has to be closed, and :over that the socket closed.
+  type Heard(t) = {:done, t} | {:left, ExitReason} | :alone | :over
+
+  pub type Told = {:started, AnyPid} | :ended
+
+  pub struct
+    # Takes over the connection once Neko is done with the request. The third argument runs before the function
+    # hears :closed, and the last one when everything is over or nothing opened.
+    accept: (HttpExchange, Pid(Told), () -> :ok, () -> :ok) -> HttpExchange,
+    open: (Wire, Pid(Told)) -> (WebSocket.Event) -> :ok,
+    alone: () -> :ok,
+    over: () -> :ok,
+    name: String = "",
+    run_ms: Int = 0,
+    # Waits until the values of the request are closed, and cuts them if they are too slow.
+    ended: (() -> :ok)? = nil,
+    # Ends the process of the route, after telling its values why.
+    cut: Inside.CutTeller? = nil,
+    note: Inside.CutTeller? = nil
+
+  pub fn told(exchange: HttpExchange, talk: Talk) :: HttpExchange do
+    let accept = talk.accept
+    let held: Mailbox(Told) = Mailbox.open()
+
+    let stop = HttpWire.stop(exchange.body.wire)
+
+    accept(
+      exchange,
+      Mailbox.pid(held),
+      fn -> if (HttpStop.asked?(stop)), do: noted(talk, :server_stopped), else: :ok end,
+      fn -> closed(talk, held, begun(held)) end
+    )
+  end
+
+  fn noted(talk: Talk, why: Neko.Cut) :: :ok do
+    let note = talk.note
+
+    if (note == nil), do: :ok, else: note(why)
+  end
+
+  pub fn begun(held: Mailbox(Told)) :: AnyPid? do
+    case Mailbox.take(held, 0) do
+      {:value, {:started, pid}} -> pid
+      _ -> nil
+    end
+  end
+
+  pub fn closed(talk: Talk, held: Mailbox(Told), function: AnyPid?) :: :ok do
+    let over = talk.over
+    let ended = talk.ended
+
+    case function do
+      nil -> stopped(talk)
+      pid -> awaited(talk, held, pid)
+    end
+    over()
+    if (ended == nil), do: :ok, else: ended()
+  end
+
+  fn awaited(talk: Talk, held: Mailbox(Told), pid: AnyPid) :: :ok do
+    case Mailbox.take(held, talk.run_ms) do
+      {:value, _} ->
+        :ok
+
+      :empty ->
+        cut(talk, :too_slow)
+        Processes.kill(pid)
+        Log.warning("#{talk.name} did not end in the #{talk.run_ms} ms after its socket closed")
+    end
+  end
+
+  pub fn stopped(talk: Talk) :: :ok, do: cut(talk, :client_left)
+
+  fn cut(talk: Talk, why: Neko.Cut) :: :ok do
+    let cut = talk.cut
+
+    if (cut == nil), do: :ok, else: cut(why)
+  end
+
+  # `start` runs the function in its own process, and `tell` makes its messages.
+  pub fn hosted(
+    request: Request,
+    config: WebSocketConfig,
+    start: (Socket(asked, news), (t) -> :ok) -> Pid(m),
+    tell: (Socket.Event(asked)) -> m
+  ) :: Result(t, Response.Raw) when asked: Spoken do
+    let held: Mailbox(Heard(t)) = Mailbox.open()
+    let box = Mailbox.pid(held)
+
+    Inside.opened(request, {:talk, offered(box, config, start, tell)})
+    case Mailbox.take(held, -1) do
+      {:value, {:done, value}} -> {:ok, value}
+      {:value, {:left, why}} -> Processes.ended_with(why)
+      _ -> {:error, Problem.internal()}
+    end
+  end
+
+  fn offered(
+    box: Pid(Heard(t)),
+    config: WebSocketConfig,
+    start: (Socket(asked, news), (t) -> :ok) -> Pid(m),
+    tell: (Socket.Event(asked)) -> m
+  ) :: Talk when asked: Spoken do
+    let begun = fn wire: Wire, connection: Pid(Told) -> started(start, wire, box, connection) end
+
+    %Talk{
+      accept: fn exchange, connection, last, over ->
+        WebSocket.accept_later(
+          exchange,
+          fn socket -> begun(Wire.of(socket), connection) end,
+          fn socket, pid, event ->
+            case event do
+              {:closed, _, _} -> last()
+              _ -> :ok
+            end
+            heard(event, Wire.of(socket), tell, fn words -> WebSocket.give(socket, pid, words) end)
+          end,
+          config: config,
+          over: over
+        )
+      end,
+      open: fn wire, connection ->
+        let pid = begun(wire, connection)
+
+        fn event -> heard(event, wire, tell, fn words -> Processes.post(pid, words) end) end
+      end,
+      alone: fn -> Processes.post(box, :alone) end,
+      over: fn -> Processes.post(box, :over) end
+    }
+  end
+
+  fn started(
+    start: (Socket(asked, news), (t) -> :ok) -> Pid(m),
+    wire: Wire,
+    box: Pid(Heard(t)),
+    connection: Pid(Told)
+  ) :: Pid(m) do
+    let pid = start(%Socket{wire: wire}, fn value -> Processes.post(box, {:done, value}) end)
+
+    Processes.tie(pid, self())
+    Processes.post(connection, {:started, pid})
+    Processes.monitor(pid, box, fn _, why -> {:left, why} end)
+    Processes.monitor(pid, connection, fn _, _ -> :ended end)
+    pid
+  end
+
+  # Runs in the process of the socket. Invalid messages never reach the function.
+  fn heard(
+    event: WebSocket.Event,
+    wire: Wire,
+    tell: (Socket.Event(asked)) -> m,
+    give: (m) -> :ok
+  ) :: :ok when asked: Spoken do
+    case event do
+      {:text, text} -> understood(Spoken.of_text(asked, text), wire, tell, give)
+      {:binary, octets} -> understood(Spoken.of_octets(asked, octets), wire, tell, give)
+      {:closed, _, _} -> give(tell(:closed))
+    end
+  end
+
+  fn understood(
+    read: Result(asked, {Int, String}),
+    wire: Wire,
+    tell: (Socket.Event(asked)) -> m,
+    give: (m) -> :ok
+  ) :: :ok do
+    let close = wire.close
+
+    case read do
+      {:ok, value} -> give(tell({:said, value}))
+      {:error, {code, why}} -> close(code, why)
+    end
+  end
+end

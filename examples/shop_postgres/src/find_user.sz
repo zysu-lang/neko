@@ -1,0 +1,8 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+
+mod FindUser do
+  @Zypg.query("select id, name from users where id = :id")
+  pub struct id: Int
+  derive Encode
+end

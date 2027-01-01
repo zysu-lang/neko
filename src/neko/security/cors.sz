@@ -1,0 +1,148 @@
+from neko import { Response }
+from neko.serving import { Bare }
+from std.net.http import { Http }
+from neko.routing import { Route }
+
+# CORS, by the Fetch standard of the WHATWG. Only browsers enforce it.
+mod Cors do
+  pub struct
+    origins: [String],
+    credentials: Bool = false,
+    headers: [String] = [],
+    exposes: [String] = []
+
+  fn max_age_s() :: Int, do: 600
+
+  pub fn of(cors: Cors) :: Result(Cors?, [String]) do
+    let faults = List.flat_map(cors.origins, &origin_faults/1) ++ together(cors)
+
+    cond do
+      faults != [] -> {:error, List.map(faults, fn fault -> "@Neko.app: cors: #{fault}" end)}
+      cors.origins == [] -> {:ok, nil}
+      true -> {:ok, cors}
+    end
+  end
+
+  pub fn given(give: (() -> {:ok, [String]} | {:error, String})?) :: Result([String], [String]) do
+    if (give == nil) do
+      {:ok, []}
+    else
+      case give() do
+        {:ok, origins} -> {:ok, origins}
+        {:error, why} -> {:error, ["@Neko.app: cors_from: #{why}"]}
+      end
+    end
+  end
+
+  fn together(cors: Cors) :: [String] do
+    let any = List.member?(cors.origins, "*")
+    let others = cors.credentials or cors.headers != [] or cors.exposes != []
+
+    cond do
+      any and cors.credentials -> ["\"*\" and cors_credentials: true would let any page use the login of who visits it"]
+      any and List.length(cors.origins) > 1 -> ["\"*\" is every origin, so it stands alone"]
+      cors.origins == [] and others -> ["the other options do nothing without an origin"]
+      true -> []
+    end
+  end
+
+  # An origin that no browser sends would never match, so it is an error.
+  fn origin_faults(origin: String) :: [String] do
+    let host = case String.split_once(origin, "://") do
+      {scheme, rest} when scheme == "https" or scheme == "http" -> rest
+      _ -> ""
+    end
+    let port = if (String.starts_with?(origin, "https:")), do: ":443", else: ":80"
+
+    cond do
+      origin == "*" -> []
+      origin == "null" -> ["\"null\" is of any page in a sandbox or in a file, so it names nobody"]
+      host == "" -> ["\"#{origin}\" is not an origin; write one as \"https://shop.example.com\""]
+      String.contains?(host, "/") -> ["\"#{origin}\" has a path; an origin ends with its host or its port"]
+      not lower_ascii?(origin) -> ["\"#{origin}\" has to be in small letters of ASCII, as a browser sends it"]
+      String.ends_with?(host, port) -> ["\"#{origin}\" has the usual port of its scheme, which a browser leaves out"]
+      true -> []
+    end
+  end
+
+  fn lower_ascii?(text: String) :: Bool do
+    String.lower(text) == text and String.length(text) == String.byte_size(text) and not String.contains?(text, " ")
+  end
+
+  pub fn asked(method: String, headers: [{String, String}]) :: String? do
+    if (method == "OPTIONS" and Http.field_of(headers, "origin") != nil) do
+      Http.field_of(headers, "access-control-request-method")
+    else
+      nil
+    end
+  end
+
+  pub fn preflight(cors: Cors, methods: [String], route: Route?, headers: [{String, String}]) :: Response.Raw do
+    let answer = Response.with_header(Bare.empty(204), "allow", String.join(methods, ", "))
+    let read = if (route == nil), do: cors.headers, else: List.uniq(read(route) ++ cors.headers)
+    let allowed = [
+      {"access-control-allow-methods", String.join(methods, ", ")},
+      {"access-control-allow-headers", String.join(List.map(read, &String.lower/1), ", ")},
+      {"access-control-max-age", "#{max_age_s()}"}
+    ]
+
+    case granted(cors, headers) do
+      nil -> varied(cors, answer)
+      origin -> varied(cors, with_all(answer, origin ++ List.filter(allowed, fn one -> not empty?(one) end)))
+    end
+  end
+
+  fn read(route: Route) :: [String] do
+    List.flat_map(route.seen, fn one ->
+      case one.place do
+        "header" -> [String.lower(one.name)]
+        "credential" -> [String.lower(one.name)]
+        "body" -> ["content-type"]
+        _ -> []
+      end
+    end)
+  end
+
+  # Errors need the headers too, or the page cannot read them.
+  pub fn shared(cors: Cors, sink response: Response.Raw, headers: [{String, String}]) :: Response.Raw do
+    let exposed = {"access-control-expose-headers", String.join(List.map(cors.exposes, &String.lower/1), ", ")}
+
+    if (Response.has_header?(response, "access-control-allow-origin")) do
+      response
+    else
+      case granted(cors, headers) do
+        nil -> varied(cors, response)
+        origin -> varied(cors, with_all(response, if (empty?(exposed)), do: origin, else: origin ++ [exposed]))
+      end
+    end
+  end
+
+  fn granted(cors: Cors, headers: [{String, String}]) :: [{String, String}]? do
+    let origin = Http.field_of(headers, "origin")
+    let credentials = if (cors.credentials), do: [{"access-control-allow-credentials", "true"}], else: []
+
+    cond do
+      origin == nil -> nil
+      any?(cors) -> [{"access-control-allow-origin", "*"}]
+      List.member?(cors.origins, origin) -> [{"access-control-allow-origin", copy origin} | credentials]
+      true -> nil
+    end
+  end
+
+  fn any?(cors: Cors) :: Bool, do: cors.origins == ["*"]
+
+  # Answers without an origin say it too, or a cache would mix them.
+  fn varied(cors: Cors, sink response: Response.Raw) :: Response.Raw do
+    if (any?(cors)), do: response, else: Response.with_header(response, "vary", "Origin")
+  end
+
+  fn with_all(response: Response.Raw, headers: [{String, String}]) :: Response.Raw do
+    %Response.Raw{response | headers: response.headers ++ headers}
+  end
+
+  fn empty?(header: {String, String}) :: Bool do
+    let {_, value} = header
+
+    value == ""
+  end
+end

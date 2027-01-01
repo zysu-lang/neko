@@ -1,0 +1,32 @@
+from zypg import { Zypg }
+from std.os import { Process }
+
+# Reads the variables that psql uses.
+mod Settings do
+  pub fn read() :: Result(Zypg.Settings, String) do
+    with {:ok, host} <- variable("PGHOST"),
+         {:ok, port} <- number("PGPORT"),
+         {:ok, user} <- variable("PGUSER"),
+         {:ok, password} <- variable("PGPASSWORD"),
+         {:ok, database} <- variable("PGDATABASE") do
+      # No TLS, for a server on the same machine. Remove `tls: :off` for any other.
+      {:ok, %Zypg.Settings{host: host, port: port, user: user, password: password, database: database, tls: :off}}
+    end
+  end
+
+  fn variable(name: String) :: Result(String, String) do
+    case Process.env(name) do
+      nil -> {:error, "#{name} is not set"}
+      value -> {:ok, value}
+    end
+  end
+
+  fn number(name: String) :: Result(Int, String) do
+    with {:ok, text} <- variable(name) do
+      case String.to_int(text) do
+        nil -> {:error, "#{name} is not a number"}
+        value -> {:ok, value}
+      end
+    end
+  end
+end

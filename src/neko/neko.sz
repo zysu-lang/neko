@@ -1,0 +1,1226 @@
+from otel import { Tracer }
+from neko.files import { Folder }
+from neko.providers import { Provider }
+from std.codec import { Codec, Decode }
+from std.os import { Processes, Raised }
+from std.net.http import { Answer, Http }
+from neko.openapi import { Docs, Document }
+from std.os.Processes import { ExitReason }
+from std.net.websocket import { WebSocketConfig }
+from neko.streams import { Address, Spoken, Talk }
+from neko.bodies import { Bodied, FileRule, Filed }
+from neko.watching import { Bodies, Watch, Watching }
+from neko.schemas import { ModelExample, Rule, Shape }
+from neko.tracing import { Background, Spanned, Tracing }
+from neko.parameters import { Addressed, Reader, Requested, Seen }
+from neko.security import { Certificate, Challenge, CookieKeys, Cors, Hsts }
+from neko.serving import { Bare, Endpoint, EntityTag, Fixed, Limits, Log, Proxy, Renewal, Server }
+from neko.routing import {
+  Limit,
+  Problem,
+  Reason,
+  Refusal,
+  Replied,
+  Route,
+  RouteTable,
+  SaidAnswers,
+  SaidNames,
+  Sample,
+  Sampled
+}
+from std.compile.annotations import {
+  Alternative,
+  CompileError,
+  EntryTypes,
+  FnInfo,
+  Function,
+  Implied,
+  Module,
+  ParamInfo,
+  TypeShape
+}
+
+# The annotations of an app, and `run`. The compiler writes the calls to the other functions.
+mod Neko do
+  # The limits of a field. It must stay first: the compiler starts the errors of `check` with the first key of the
+  # module.
+  pub annotation FieldRule, key: :rule, on: :field do
+    min: Int? = nil
+    max: Int? = nil
+    min_length: Int? = nil
+    max_length: Int? = nil
+    one_of: [String] = []
+  end
+
+  # An example for the documents: @Neko.example(%{name: "Ana", age: 30}), or several with names:
+  # @Neko.example(named: [{"a child", %{name: "Eva", age: 8}}]).
+  # The compiler checks their fields and rules. An example that comes with an error reason also goes through
+  # @Neko.on_error when the app opens, to find its status.
+  pub annotation Example, key: :example, on: :struct, first: sample, sample: sample, samples: named do
+    sample: self? = nil
+    named: [{String, self}] = []
+  end
+
+  # The program: its routes, and what one request may use.
+  # - `middleware` goes around every answer, the first one outermost.
+  # - `stop_ms` is how long running requests have after SIGTERM or SIGINT. Closing has 1.5 s more, which fits in the
+  #   10 s of Docker. 0 leaves the signals to the system.
+  # - `cors` lists the origins whose pages may read the answers, or only "*". `cors_from` gives more of them, once,
+  #   before the port opens. `cors_credentials` allows cookies.
+  # - `compress: true` sends text of 1 KiB or more in gzip. A page that shows a secret next to text chosen by a
+  #   stranger leaks it by its size (BREACH): give its route `compress: false`.
+  # - `cookie_keys` gives keys of 32 octets or more. The first one signs, and all are accepted.
+  # - `etag: true` tags each GET by its body and answers 304 when it did not change. The function still runs.
+  # - `headers` go on every answer. The closest level wins, and what a function writes wins over all.
+  # - `hsts_days` tells browsers to use only HTTPS for that long, even if the certificate is gone. 0 takes it back.
+  # - `limit: {100, :minute}` counts by client address, or by the IPv6 /64. `limit_by` gives another key, or nil to
+  #   not count. Limits of the app, the router and the route all apply.
+  # - `folders: [{"/assets", "public"}]` serves files to everybody. `listed` also shows their names.
+  # - For a test: @Neko.app(from: Main, replace: [{Database.pool, Memory.pool}]).
+  pub annotation AppOptions, key: :app, on: :mod, builds: Application, copies: from, swaps: replace do
+    title: String = ""
+    version: String = ""
+    routers: [Module] = []
+    beside: [Module] = []
+    folders: [{String, String}] = []
+    listed: [String] = []
+    headers: [{String, String}] = []
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+    docs: Bool = true
+    body_bytes: Int = 1048576
+    run_ms: Int = 30000
+    stop_ms: Int = 8000
+    upload_folder: String = "/var/tmp"
+    cors: [String] = []
+    cors_from: (() -> {:ok, [String]} | {:error, String})? = nil
+    cors_credentials: Bool = false
+    cors_headers: [String] = []
+    cors_exposes: [String] = []
+    compress: Bool = false
+    cookie_keys: (() -> {:ok, [String]} | {:error, String})? = nil
+    etag: Bool = false
+    hsts_days: Int? = nil
+    on_exception: ((Raised.Reason, String) -> Response.Raw?)? = nil
+    on_problem: ((Problem) -> Shaped)? = nil
+    from: Module? = nil
+    replace: [{Function, Function}] = []
+  end
+
+  # An app beside the one that names it in `beside:`, on a port of its own. Values of `once: :app` are shared, and
+  # @Neko.on_error, on_problem and on_exception answer for all.
+  pub annotation SideOptions, key: :side, on: :mod, first: name, groups: true do
+    name: String
+    title: String = ""
+    version: String = ""
+    routers: [Module] = []
+    folders: [{String, String}] = []
+    listed: [String] = []
+    headers: [{String, String}] = []
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+    docs: Bool = true
+    body_bytes: Int = 1048576
+    run_ms: Int = 30000
+    upload_folder: String = "/var/tmp"
+    cors: [String] = []
+    cors_from: (() -> {:ok, [String]} | {:error, String})? = nil
+    cors_credentials: Bool = false
+    cors_headers: [String] = []
+    cors_exposes: [String] = []
+    compress: Bool = false
+    cookie_keys: (() -> {:ok, [String]} | {:error, String})? = nil
+    etag: Bool = false
+    hsts_days: Int? = nil
+  end
+
+  # Answers when a route broke: `pub fn broke(reason: Reason, detail: String) :: Response(t)?`, with the Reason of
+  # std.os.Raised.
+  # Without it, or with nil, the client gets a 503 for :timeout and a 500 for the rest. `detail` may hold personal
+  # data: do not send it to the client. It does not run once the answer has begun.
+  pub annotation OnException, key: :on_exception, on: :fn, fills: on_exception, through: excepted do
+  end
+
+  pub fn excepted(given: Response(t)?) :: neko.Response.Raw? when t: Answer do
+    case given do
+      nil -> nil
+      response -> Response.raw(response)
+    end
+  end
+
+  # Writes the body of the errors that Neko finds: `pub fn found(problem: Problem) :: Fault`.
+  # The status is `problem.status`, unless it gives a Response with another. From 500 on `problem.error` is only
+  # "internal", "timeout" or "unavailable". It has 2 s, and also runs when the app opens, for the documents.
+  pub annotation OnProblem, key: :on_problem, on: :fn, fills: on_problem, through: problem_shaped do
+  end
+
+  pub fn problem_shaped(given: t) :: neko.Shaped when t: Replied, do: Shaped.of(given)
+
+  # Answers every reason: `pub fn status(reason: Reason) :: Int`, or `pub fn refused(reason: Reason) ::
+  # Response(Fault)`. A reason that is not in its type does not compile. Without it only the common reasons do.
+  pub annotation OnError, key: :on_error, on: :fn, refuses: true do
+  end
+
+  # Routes with a common prefix. Prefixes add up, and a route has the tag of its closest router.
+  pub annotation RouterOptions, key: :router, on: :mod, groups: true do
+    prefix: String = ""
+    tag: String = ""
+    routers: [Module] = []
+    folders: [{String, String}] = []
+    listed: [String] = []
+    headers: [{String, String}] = []
+    bodies: Bool = true
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  # - `bodies: false` never logs the bodies of this route.
+  # - `cache_s` is how long a browser may reuse a good answer, and `cache_public: true` allows shared caches. 0 is
+  #   no-store.
+  # - `quiet_ms` is for health checks: a good answer within that time leaves no span and no log line.
+  pub annotation Get, key: :get, on: :fn, first: path, runs: true, reached: true, implies: named do
+    path: String
+    status: Int = 200
+    compress: Bool? = nil
+    etag: Bool? = nil
+    cache_s: Int? = nil
+    cache_public: Bool = false
+    headers: [{String, String}] = []
+    bodies: Bool = true
+    quiet_ms: Int? = nil
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  pub annotation Post, key: :post, on: :fn, first: path, runs: true, reached: true, implies: named do
+    path: String
+    status: Int = 200
+    compress: Bool? = nil
+    headers: [{String, String}] = []
+    bodies: Bool = true
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  pub annotation Put, key: :put, on: :fn, first: path, runs: true, reached: true, implies: named do
+    path: String
+    status: Int = 200
+    compress: Bool? = nil
+    headers: [{String, String}] = []
+    bodies: Bool = true
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  pub annotation Patch, key: :patch, on: :fn, first: path, runs: true, reached: true, implies: named do
+    path: String
+    status: Int = 200
+    compress: Bool? = nil
+    headers: [{String, String}] = []
+    bodies: Bool = true
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  pub annotation Delete, key: :delete, on: :fn, first: path, runs: true, reached: true, implies: named do
+    path: String
+    status: Int = 200
+    compress: Bool? = nil
+    headers: [{String, String}] = []
+    bodies: Bool = true
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  # Server-sent events. The function runs once, when the page connects, and hands its address to who has something
+  # to send. When it ends with :ok the page gets 200 and then whatever is sent to the address. Values of `once:
+  # :request` close when the function ends, not when the page leaves.
+  pub annotation Events, key: :events, on: :fn, first: path, runs: true, reached: true, implies: named do
+    path: String
+    headers: [{String, String}] = []
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  # The address of the page: a Pid(Change), or a Pid(Event(Change)) for named events. A process that monitors it
+  # hears when the page leaves.
+  pub annotation Channel, key: :channel, on: :param, reads: channel, late: true do
+  end
+
+  # A GET whose function writes its answer in parts. It may refuse until the first part goes out; a failure after
+  # that cuts the answer. `run_ms` is for each part. `compress: true` holds 430 KB while it runs, so the app option
+  # does not apply here.
+  pub annotation StreamOptions, key: :stream, on: :fn, first: path, runs: true, reached: true, implies: named do
+    path: String
+    type: String
+    compress: Bool = false
+    headers: [{String, String}] = []
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  pub annotation Writing, key: :output, on: :param, reads: output, late: true do
+  end
+
+  # A WebSocket. The function runs in the process of that client, and the socket closes when it ends. What it
+  # depends on may still refuse with a status. Only pages of the same host, or of an origin in `cors:`, may open it.
+  # A message over `message_bytes` closes with 1009. One connection may hold up to 6 times that, plus 2.25 MiB.
+  # `protocols` lists the subprotocols, the best first.
+  pub annotation SocketOptions, key: :socket, on: :fn, first: path, runs: true, reached: true, implies: named, starts: hosted do
+    path: String
+    message_bytes: Int = 1048576
+    protocols: [String] = []
+    middleware: [(Request, (Request) -> Response.Raw) -> Response.Raw] = []
+    limit: {Int, :second | :minute | :hour}? = nil
+    limit_by: ((Request) -> String?)? = nil
+  end
+
+  # The other end: a Socket(Asked, News), where Asked comes from the page and News goes to it. With `as: :socket`
+  # the function receives {:socket, Socket.Event(Asked)}.
+  pub annotation Connection, key: :connection, on: :param do
+    as: Alternative
+  end
+
+  pub annotation Path, key: :path, on: :param, reads: path do
+  end
+
+  pub annotation Query, key: :query, on: :param, first: name, reads: query do
+    name: String? = nil
+  end
+
+  pub annotation Header, key: :header, on: :param, first: name, reads: header do
+    name: String? = nil
+  end
+
+  # Who sends the request. Without it the answer is a 401 with WWW-Authenticate. `:bearer` gives the token, `:basic`
+  # gives `user:password`, and without a scheme it is a key in its own header, such as x-key.
+  pub annotation Credential, key: :credential, on: :param, first: name, reads: credential do
+    name: String? = nil
+    scheme: (:bearer | :basic)? = nil
+  end
+
+  pub annotation Cookie, key: :cookie, on: :param, first: name, reads: cookie do
+    name: String? = nil
+  end
+
+  # A cookie of Response.with_signed_cookie. One that was changed, expired or does not fit the type counts as
+  # absent.
+  pub annotation SignedCookie, key: :signed_cookie, on: :param, first: name, reads: signed_cookie do
+    name: String? = nil
+  end
+
+  # The Ip.Address of the client. Forwarding headers count only from an address in `proxy:`.
+  pub annotation Client, key: :client, on: :param, reads: client do
+  end
+
+  # The whole Request, without its body. What is read from it is not in the documents.
+  pub annotation WholeRequest, key: :request, on: :param, reads: request do
+  end
+
+  # The otel Span of the request. Without `trace:` it measures nothing.
+  pub annotation SpanOfRequest, key: :span, on: :param, reads: span do
+  end
+
+  # The body as JSON, or as it came for a Media. It is read last, after everything that may refuse. `unknown:
+  # :refused` gives a 422 for a field that the type does not have, except for the names in `ignored`.
+  pub annotation Body, key: :body, on: :param, reads: body, late: true do
+    unknown: :ignored | :refused = :ignored
+    ignored: [String] = []
+  end
+
+  pub annotation Form, key: :form, on: :param, first: name, reads: form, late: true do
+    name: String? = nil
+  end
+
+  # A file of a form: an Upload, or a list of at most `max_files`. It is deleted at the end of the request unless
+  # Upload.keep took it. With `types`, a PNG, JPEG, GIF or WebP must begin as one; the content of other types is not
+  # checked.
+  pub annotation File, key: :file, on: :param, first: name, reads: file, late: true do
+    name: String? = nil
+    max_bytes: Int = 10485760
+    types: [String] = []
+    max_files: Int = 10
+  end
+
+  pub compile fn check(
+    shape: TypeShape(Codec.NoNote, Example, Codec.NoNote, FieldRule, Codec.NoNote)
+  ) :: [CompileError] do
+    case shape do
+      {:struct, info, _, note, fields} ->
+        List.flat_map(fields, fn field -> Rule.errors(field) end) ++ ModelExample.errors(note, fields, info.at)
+
+      {:union, _, _, _, _} -> []
+    end
+  end
+
+  pub annotation Depends, key: :depends, on: :param, first: function, asks: function do
+    function: Function
+  end
+
+  pub type Ending =
+    # A value, a Response, or an error that Neko found.
+    | {:answered, Int}
+    # The status and the name of the reason, without its value.
+    | {:refused, Int, String}
+    # Ended by Neko before the answer was complete.
+    | {:cut, Cut}
+    # It failed by itself.
+    | {:died, ExitReason}
+
+  # :too_slow is over `run_ms`. :client_left also covers a HEAD, or a middleware that gave another answer.
+  # :server_stopped is over `stop_ms`.
+  pub type Cut = :too_slow | :client_left | :server_stopped
+
+  # The life of a value. :app is made before the port opens, and :request at most once in each request. `close` runs
+  # at its end. `ended` replaces it and also hears how the route ended. An error from either turns a good answer
+  # into a 500.
+  pub annotation Provides(t, c, e), key: :provides, on: :fn, keeps: once do
+    once: :app | :request
+    close: ((t) -> c)? = nil
+    ended: ((t, Ending) -> e)? = nil
+  end
+
+  # Only for Background.open.
+  pub annotation Measures, key: :measures, on: :fn, keeps: once do
+    once: :app | :request
+  end
+
+  # Opens the app and serves until it is asked to stop. An app that cannot open says why and exits with 1.
+  # - Without `address` the whole network can reach it.
+  # - `proxy` lists the addresses or networks whose X-Forwarded-For, -Proto and -Host are believed. `proxy_header:
+  #   :forwarded` reads Forwarded (RFC 7239) instead.
+  # - `trace` gives each request a span, never with its address.
+  # - `trace_from` says whose `traceparent` is believed: :nobody, :proxy or :anybody.
+  # - `beside` says where the other apps listen. All ports open, or none.
+  # - `watch` logs each request. It needs `trace:` from an `Otel` with `logs:`.
+  pub fn run(
+    type m,
+    address: String? = nil,
+    port: Int = 8080,
+    certificate: Result(Certificate, String)? = nil,
+    redirect_port: Int? = nil,
+    proxy: [String] = [],
+    proxy_header: (:x_forwarded | :forwarded)? = nil,
+    trace: Tracing.Teller? = nil,
+    trace_from: Tracing.Trust = :nobody,
+    beside: [Side.Place] = [],
+    watch: Watch? = nil
+  ) :: :ok when m: Application do
+    let served = with {:ok, listened} <- Endpoint.address(address),
+                      {:ok, trusted} <- Proxy.of(proxy, proxy_header),
+                      {:ok, proof} <- proof(certificate),
+                      {:ok, _} <- fitting(Tracing.fault(trace, trace_from, trusted != nil)),
+                      {:ok, _} <- fitting(Watching.fault(watch, trace)),
+                      {:ok, places} <- Side.known(beside),
+                      {:ok, app} <- made(m),
+                      {:ok, _} <- unseen(app, proof) do
+      let endpoint = %Endpoint{address: listened, port: port}
+
+      let known = %App{app | proxy: trusted}
+      let traced = if (trace == nil), do: known, else: App.traced(known, trace, trust: trace_from)
+
+      if (trace == nil), do: App.known(known, nil)
+      let ready = if (watch == nil), do: traced, else: App.watched(traced, watch)
+
+      case Side.served(ready, places) do
+        {:ok, sides} ->
+          told(Server.run(ready, endpoint, certificate: proof, redirect_port: redirect_port, sides: sides), endpoint)
+
+        {:error, why} ->
+          let close = ready.close
+
+          close(0)
+          {:error, why}
+      end
+    end
+
+    case served do
+      {:ok, _} ->
+        :ok
+
+      {:error, why} -> if (watch == nil), do: not_opened(why), else: not_opened_told(why, trace)
+    end
+  end
+
+  # The options of `watch:`. `bodies` says which requests have their bodies logged, `headers` which request headers,
+  # and `id_header` puts the trace number in each answer.
+  # `key:` and `unmarked:` belong in the settings of Otel, and are here only for the tracer of a test.
+  pub fn watch(
+    bodies: Bodies.When? = nil,
+    key: String = "",
+    headers: [String] = [],
+    body_bytes: Int = 8192,
+    id_header: String? = nil,
+    unmarked: :shown | :hidden = :shown
+  ) :: Watch do
+    %Watch{bodies: bodies, key: key, headers: headers, body_bytes: body_bytes, id_header: id_header, unmarked: unmarked}
+  end
+
+  pub fn beside(
+    name: String,
+    port: Int,
+    address: String? = nil,
+    proxy: [String] = [],
+    proxy_header: (:x_forwarded | :forwarded)? = nil
+  ) :: Side.Place do
+    %Side.Place{name: name, address: address, port: port, proxy: proxy, proxy_header: proxy_header}
+  end
+
+  pub fn side(app: App, name: String) :: Result(App, String), do: Side.found(app, name)
+
+  fn fitting(fault: String?) :: Result(:ok, String), do: if (fault == nil), do: {:ok, :ok}, else: {:error, fault}
+
+  fn unseen(app: App, proof: Certificate?) :: Result(:ok, String) do
+    case if (proof == nil), do: {:ok, :ok}, else: Renewal.hidden(every_route(app), proof) do
+      {:ok, _} ->
+        {:ok, :ok}
+
+      {:error, why} ->
+        let close = app.close
+
+        close(0)
+        {:error, why}
+    end
+  end
+
+  fn every_route(app: App) :: [Route] do
+    app.routes ++ List.flat_map(app.sides, fn one ->
+      let {_, side} = one
+
+      side.routes
+    end)
+  end
+
+  fn not_opened(why: String) :: Never do
+    print("the app did not open\n" <> why)
+    Processes.exited(1)
+  end
+
+  fn not_opened_told(why: String, trace: Tracing.Teller?) :: Never do
+    Log.error("the app did not open: #{String.join(String.lines(why), "; ")}")
+    # The log is written by another process, and the program exits here.
+    if (trace != nil), do: Tracer.flush(trace, 1000)
+    Processes.exited(1)
+  end
+
+  pub fn open(type m) :: Result(App, String) when m: Application do
+    with {:ok, app} <- made(m) do
+      App.known(app, nil)
+      {:ok, app}
+    end
+  end
+
+  fn made(type m) :: Result(App, String) when m: Application do
+    case Application.open(m) do
+      {:ok, app} -> {:ok, app}
+      {:error, faults} -> {:error, String.join(faults, "\n")}
+    end
+  end
+
+  pub fn routes(type m) :: Result([Route], String) when m: Application do
+    with {:ok, app} <- open(m) do
+      {:ok, app.routes}
+    end
+  end
+
+  pub fn print_routes(type m) :: :ok when m: Application do
+    case routes(m) do
+      {:ok, found} -> print(RouteTable.text(found))
+      {:error, why} -> not_opened(why)
+    end
+  end
+
+  # PEM files. With `every_s` they are read again while the server runs, and new connections get the new
+  # certificate.
+  pub fn certificate(chain: String, key: String, every_s: Int? = nil) :: Result(Certificate, String) do
+    Certificate.read(chain, key, every_s: every_s)
+  end
+
+  fn proof(given: Result(Certificate, String)?) :: Result(Certificate?, String) do
+    case given do
+      nil -> {:ok, nil}
+      {:ok, certificate} -> {:ok, certificate}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  fn told(served: Result(:ok, Server.Error), endpoint: Endpoint) :: Result(:ok, String) do
+    case served do
+      {:ok, _} -> {:ok, :ok}
+      {:error, :bad_certificate} -> {:error, "the certificate and its key are not good"}
+      {:error, :udp_port_taken} -> {:error, "#{Endpoint.shown(endpoint)} is taken in UDP, for HTTP/3"}
+      {:error, {:listen, place, why}} -> {:error, Endpoint.refused(place, why)}
+    end
+  end
+
+  # Lets `:id` in the path stand for @Neko.path. The prefix of another module is not known here.
+  pub compile fn named(note: Get, router: RouterOptions?) :: [Implied], do: SaidNames.of(note.path, router)
+
+  pub compile fn named(note: Post, router: RouterOptions?) :: [Implied], do: SaidNames.of(note.path, router)
+
+  pub compile fn named(note: Put, router: RouterOptions?) :: [Implied], do: SaidNames.of(note.path, router)
+
+  pub compile fn named(note: Patch, router: RouterOptions?) :: [Implied], do: SaidNames.of(note.path, router)
+
+  pub compile fn named(note: Delete, router: RouterOptions?) :: [Implied], do: SaidNames.of(note.path, router)
+
+  pub compile fn named(note: Events, router: RouterOptions?) :: [Implied], do: SaidNames.of(note.path, router)
+
+  pub compile fn named(note: StreamOptions, router: RouterOptions?) :: [Implied], do: SaidNames.of(note.path, router)
+
+  pub compile fn named(note: SocketOptions, router: RouterOptions?) :: [Implied], do: SaidNames.of(note.path, router)
+
+  pub fn path(request: Request, info: ParamInfo, _note: Path, type t) :: Reader.Read(t) when t: Decode do
+    Reader.path(request, info, t)
+  end
+
+  pub fn query(request: Request, info: ParamInfo, note: Query, type t) :: Reader.Read(t) when t: Decode do
+    let name = named(note.name, info.name)
+
+    Reader.text(Request.find(request.query, name), info, name, t)
+  end
+
+  pub fn header(request: Request, info: ParamInfo, note: Header, type t) :: Reader.Read(t) when t: Decode do
+    let name = header_name(note.name, info)
+
+    Reader.text(Http.field_of(request.headers, name), info, name, t)
+  end
+
+  pub fn credential(request: Request, info: ParamInfo, note: Credential, type t) :: Reader.Read(t) when t: Decode do
+    Reader.credential(
+      Challenge.given(Http.field_of(request.headers, credential_name(note, info)), note.scheme),
+      info,
+      t
+    )
+  end
+
+  pub fn cookie(request: Request, info: ParamInfo, note: Cookie, type t) :: Reader.Read(t) when t: Decode do
+    let name = named(note.name, info.name)
+
+    Reader.text(Request.find(Request.cookies(request), name), info, name, t)
+  end
+
+  pub fn signed_cookie(
+    request: Request,
+    info: ParamInfo,
+    note: SignedCookie,
+    type t
+  ) :: Reader.Read(t) when t: Decode do
+    Reader.signed(request, info, named(note.name, info.name), t)
+  end
+
+  pub fn client(request: Request, _info: ParamInfo, _note: Client, type t) :: Reader.Read(t) when t: Addressed do
+    let address = request.client
+
+    if (address == nil) do
+      {:error, Problem.response(400, "gone")}
+    else
+      let found: t = Addressed.from_address(t, address)
+
+      {:ok, found}
+    end
+  end
+
+  pub fn request(request: Request, _info: ParamInfo, _note: WholeRequest, type t) :: Reader.Read(t) when t: Requested do
+    let found: t = Requested.from_request(t, Inside.shown(request))
+
+    {:ok, found}
+  end
+
+  pub fn span(request: Request, _info: ParamInfo, _note: SpanOfRequest, type t) :: Reader.Read(t) when t: Spanned do
+    let found: t = Spanned.from_span(t, Tracing.span(Inside.of(request).trace))
+
+    {:ok, found}
+  end
+
+  pub fn body(request: Request, info: ParamInfo, note: Body, type t) :: Reader.Read(t) when t: Bodied do
+    Reader.body(request, info, note, t)
+  end
+
+  pub fn form(request: Request, info: ParamInfo, note: Form, type t) :: Reader.Read(t) when t: Decode do
+    Reader.form(request, info, named(note.name, info.name), t)
+  end
+
+  pub fn file(request: Request, info: ParamInfo, note: File, type t) :: Reader.Read(t) when t: Filed do
+    Reader.file(request, info, named(note.name, info.name), t)
+  end
+
+  pub fn channel(request: Request, _info: ParamInfo, _note: Channel, type t) :: Reader.Read(t) when t: Address do
+    let {address, next} = Address.open(t)
+
+    Inside.opened(request, {:events, next})
+    {:ok, address}
+  end
+
+  pub fn output(request: Request, _info: ParamInfo, _note: Writing, type t) :: Reader.Read(t) when t: Written do
+    let write = Inside.of(request).write
+
+    if (write == nil) do
+      {:error, Problem.internal()}
+    else
+      let out: t = Written.over(t, write)
+
+      {:ok, out}
+    end
+  end
+
+  # A socket function without @Neko.connection. The app does not open with one.
+  pub fn hosted(_request: Request, _note: SocketOptions, _start: ((t) -> :ok) -> Pid(m)) :: Result(t, Response.Raw) do
+    {:error, Problem.internal()}
+  end
+
+  pub fn hosted(
+    request: Request,
+    note: SocketOptions,
+    start: (Socket(asked, news), (t) -> :ok) -> Pid(m),
+    tell: (Socket.Event(asked)) -> m
+  ) :: Result(t, Response.Raw) when asked: Spoken do
+    let config = %WebSocketConfig{
+      origins: ["*"],
+      message_bytes: note.message_bytes,
+      frame_bytes: note.message_bytes,
+      subprotocols: note.protocols
+    }
+
+    Talk.hosted(request, config, start, tell)
+  end
+
+  fn named(written: String?, own: String) :: String, do: if (written == nil), do: own, else: written
+
+  fn header_name(written: String?, info: ParamInfo) :: String, do: named(written, String.replace(info.name, "_", "-"))
+
+  fn credential_name(note: Credential, info: ParamInfo) :: String do
+    if (note.name == nil and note.scheme != nil), do: "authorization", else: header_name(note.name, info)
+  end
+
+  pub fn seen(info: ParamInfo, _note: Path, type t) :: Seen when t: Decode do
+    Seen.of(info, info.name, Shape.of_text(t))
+  end
+
+  pub fn seen(info: ParamInfo, note: Query, type t) :: Seen when t: Decode do
+    Seen.asked(info, named(note.name, info.name), Shape.of_text(t))
+  end
+
+  pub fn seen(info: ParamInfo, note: Header, type t) :: Seen when t: Decode do
+    Seen.asked(info, header_name(note.name, info), Shape.of_text(t))
+  end
+
+  pub fn seen(info: ParamInfo, note: Credential, type t) :: Seen when t: Decode do
+    Seen.credential(info, credential_name(note, info), note.scheme, Shape.of_text(t))
+  end
+
+  pub fn seen(info: ParamInfo, note: Cookie, type t) :: Seen when t: Decode do
+    Seen.cookie(info, named(note.name, info.name), Shape.of_text(t))
+  end
+
+  pub fn seen(info: ParamInfo, note: SignedCookie, type t) :: Seen when t: Decode do
+    Seen.signed_cookie(info, named(note.name, info.name))
+  end
+
+  pub fn seen(info: ParamInfo, _note: Client, type t) :: Seen when t: Addressed do
+    Seen.of(info, info.name, Shape.octets())
+  end
+
+  pub fn seen(info: ParamInfo, _note: WholeRequest, type t) :: Seen when t: Requested do
+    Seen.of(info, info.name, Shape.octets())
+  end
+
+  pub fn seen(info: ParamInfo, _note: SpanOfRequest, type t) :: Seen when t: Spanned do
+    Seen.of(info, info.name, Shape.octets())
+  end
+
+  pub fn seen(info: ParamInfo, note: Body, type t) :: Seen when t: Bodied do
+    let raw = Bodied.raw?(t)
+    let refuses = note.unknown == :refused
+    let wrong = cond do
+      raw and (refuses or note.ignored != []) -> ["a Media has no fields; take unknown: and ignored: away"]
+      note.ignored != [] and not refuses -> ["ignored: is for a body with unknown: :refused"]
+      true -> []
+    end
+    let shape = if (raw), do: Shape.octets(), else: Shape.of(t)
+
+    %Seen{Seen.of(info, info.name, shape) | raw: raw, closed: if (refuses), do: note.ignored, else: nil, wrong: wrong}
+  end
+
+  pub fn seen(info: ParamInfo, note: Form, type t) :: Seen when t: Decode do
+    Seen.asked(info, named(note.name, info.name), Shape.of_text(t))
+  end
+
+  pub fn seen(info: ParamInfo, note: File, type t) :: Seen when t: Filed do
+    let count = if (Filed.many?(t)), do: note.max_files, else: 1
+
+    Seen.file(
+      info,
+      named(note.name, info.name),
+      %FileRule{max_bytes: note.max_bytes, types: note.types, max_files: count, many: Filed.many?(t)}
+    )
+  end
+
+  pub fn seen(info: ParamInfo, _note: Channel, type t) :: Seen when t: Address do
+    Seen.of(info, info.name, Address.shape(t))
+  end
+
+  pub fn seen(info: ParamInfo, _note: Writing, type t) :: Seen when t: Written do
+    Seen.of(info, info.name, Shape.octets())
+  end
+
+  pub fn seen(info: ParamInfo, _note: Connection, type t) :: Seen when t: Conversed do
+    %Seen{Seen.of(info, info.name, Conversed.asked(t)) | news: Conversed.news(t)}
+  end
+
+  pub fn gives(_note: Get, type t) :: Shape when t: Replied, do: Replied.shape(t)
+
+  pub fn gives(_note: SocketOptions, type t) :: Shape, do: Shape.of(t)
+
+  pub fn gives(_note: StreamOptions, type t) :: Shape when t: Written, do: Shape.octets()
+
+  pub fn gives(_note: Events, type t) :: Shape, do: Shape.of(t)
+
+  pub fn gives(_note: Post, type t) :: Shape when t: Replied, do: Replied.shape(t)
+
+  pub fn gives(_note: Put, type t) :: Shape when t: Replied, do: Replied.shape(t)
+
+  pub fn gives(_note: Patch, type t) :: Shape when t: Replied, do: Replied.shape(t)
+
+  pub fn gives(_note: Delete, type t) :: Shape when t: Replied, do: Replied.shape(t)
+
+  pub fn stops(
+    info: FnInfo,
+    type e,
+    said: a,
+    samples: [{String, String, () -> s}]
+  ) :: Refusal when a: SaidAnswers, s: Sampled do
+    let named = SaidAnswers.body(a)
+    let body = if (named == nil), do: Sampled.body(s), else: named
+    let shape = Shape.of(e)
+
+    %Refusal{
+      Refusal.of(shape, SaidAnswers.answers(said), body) | owner: "#{info.module}.#{info.name}",
+      samples: Sample.all(shape, samples)
+    }
+  end
+
+  pub fn entry(
+    info: FnInfo,
+    note: Get,
+    run: (Request) -> Response.Raw,
+    types: EntryTypes(Seen, Shape, Refusal)
+  ) :: Route do
+    let quiet = note.quiet_ms
+
+    made(
+      %Route{
+        Route.of(info, "GET", note.path, run) | status: note.status,
+        quiet_ms: quiet,
+        wrong: if (quiet != nil and quiet < 1), do: ["quiet_ms has to be more than 0"], else: [],
+        compress: note.compress,
+        recorded: note.bodies,
+        etag: note.etag,
+        headers: note.headers,
+        cache_s: note.cache_s,
+        cache_public: note.cache_public
+      },
+      note.middleware,
+      Limit.of(note.limit, note.limit_by),
+      types
+    )
+  end
+
+  pub fn entry(
+    info: FnInfo,
+    note: Post,
+    run: (Request) -> Response.Raw,
+    types: EntryTypes(Seen, Shape, Refusal)
+  ) :: Route do
+    made(
+      %Route{
+        Route.of(info, "POST", note.path, run) | status: note.status,
+        compress: note.compress,
+        recorded: note.bodies,
+        headers: note.headers
+      },
+      note.middleware,
+      Limit.of(note.limit, note.limit_by),
+      types
+    )
+  end
+
+  pub fn entry(
+    info: FnInfo,
+    note: Put,
+    run: (Request) -> Response.Raw,
+    types: EntryTypes(Seen, Shape, Refusal)
+  ) :: Route do
+    made(
+      %Route{
+        Route.of(info, "PUT", note.path, run) | status: note.status,
+        compress: note.compress,
+        recorded: note.bodies,
+        headers: note.headers
+      },
+      note.middleware,
+      Limit.of(note.limit, note.limit_by),
+      types
+    )
+  end
+
+  pub fn entry(
+    info: FnInfo,
+    note: Patch,
+    run: (Request) -> Response.Raw,
+    types: EntryTypes(Seen, Shape, Refusal)
+  ) :: Route do
+    made(
+      %Route{
+        Route.of(info, "PATCH", note.path, run) | status: note.status,
+        compress: note.compress,
+        recorded: note.bodies,
+        headers: note.headers
+      },
+      note.middleware,
+      Limit.of(note.limit, note.limit_by),
+      types
+    )
+  end
+
+  pub fn entry(
+    info: FnInfo,
+    note: Delete,
+    run: (Request) -> Response.Raw,
+    types: EntryTypes(Seen, Shape, Refusal)
+  ) :: Route do
+    made(
+      %Route{
+        Route.of(info, "DELETE", note.path, run) | status: note.status,
+        compress: note.compress,
+        recorded: note.bodies,
+        headers: note.headers
+      },
+      note.middleware,
+      Limit.of(note.limit, note.limit_by),
+      types
+    )
+  end
+
+  pub fn entry(
+    info: FnInfo,
+    note: Events,
+    run: (Request) -> Response.Raw,
+    types: EntryTypes(Seen, Shape, Refusal)
+  ) :: Route do
+    made(
+      %Route{Route.of(info, "GET", note.path, run) | kind: :events, headers: note.headers},
+      note.middleware,
+      Limit.of(note.limit, note.limit_by),
+      types
+    )
+  end
+
+  pub fn entry(
+    info: FnInfo,
+    note: SocketOptions,
+    run: (Request) -> Response.Raw,
+    types: EntryTypes(Seen, Shape, Refusal)
+  ) :: Route do
+    let small = if (note.message_bytes > 0), do: [], else: ["message_bytes has to be more than 0"]
+    let wrong = small ++ Socket.protocol_faults(note.protocols)
+
+    made(
+      %Route{Route.of(info, "GET", note.path, run) | kind: :socket, wrong: wrong},
+      note.middleware,
+      Limit.of(note.limit, note.limit_by),
+      types
+    )
+  end
+
+  pub fn entry(
+    info: FnInfo,
+    note: StreamOptions,
+    run: (Request) -> Response.Raw,
+    types: EntryTypes(Seen, Shape, Refusal)
+  ) :: Route do
+    made(
+      %Route{
+        Route.of(info, "GET", note.path, run) | kind: {:stream, content_type(note)},
+        compress: note.compress,
+        headers: note.headers
+      },
+      note.middleware,
+      Limit.of(note.limit, note.limit_by),
+      types
+    )
+  end
+
+  fn made(route: Route, middlewares: [Middleware], limit: Limit, types: EntryTypes(Seen, Shape, Refusal)) :: Route do
+    Route.typed(Route.around(route, middlewares, limit), types)
+  end
+
+  pub fn answered(note: Get, value: t) :: Response.Raw when t: Replied, do: Replied.raw(value, note.status)
+
+  pub fn answered(note: Post, value: t) :: Response.Raw when t: Replied, do: Replied.raw(value, note.status)
+
+  pub fn answered(note: Put, value: t) :: Response.Raw when t: Replied, do: Replied.raw(value, note.status)
+
+  pub fn answered(note: Patch, value: t) :: Response.Raw when t: Replied, do: Replied.raw(value, note.status)
+
+  pub fn answered(note: Delete, value: t) :: Response.Raw when t: Replied, do: Replied.raw(value, note.status)
+
+  pub fn answered(_note: Events, _value: :ok) :: Response.Raw, do: Bare.beginning("text/event-stream")
+
+  pub fn answered(_note: SocketOptions, _value: :ok) :: Response.Raw, do: Bare.empty(204)
+
+  pub fn answered(note: StreamOptions, value: Output) :: Response.Raw do
+    %Response.Raw{status: 200, headers: [{"content-type", content_type(note)}], body: Output.rest(value)}
+  end
+
+  # `note.type` cannot be written, because `type` is a reserved word.
+  fn content_type(note: StreamOptions) :: String do
+    let %StreamOptions{type: written} = note
+
+    written
+  end
+
+  pub fn refused(why: Reason.Common) :: Response.Raw, do: Problem.refused(why)
+
+  pub fn refused(status: Int, why: e) :: Response.Raw, do: Problem.refused(status, why)
+
+  pub fn refused(given: Response(t), why: e) :: Response.Raw when t: Answer, do: Problem.refused(given, why)
+
+  pub fn missing(info: ParamInfo) :: Response.Raw, do: Problem.missing(info.source, info.name)
+
+  # One overload for each way to close a value. An option left out has the type :none, so an invalid combination
+  # matches none, and the compiler shows these parameter names as the reason.
+  pub fn uses(
+    request: Request,
+    info: FnInfo,
+    _close_or_ended_but_not_both: Provides(t, :none, :none),
+    make: (Request) -> Result(t, Response.Raw),
+    rest: (t) -> Response.Raw
+  ) :: Response.Raw do
+    Provider.uses(request, info, nil, make, rest)
+  end
+
+  pub fn uses(
+    request: Request,
+    info: FnInfo,
+    close_or_ended_but_not_both: Provides(t, :ok | {:error, e}, :none),
+    make: (Request) -> Result(t, Response.Raw),
+    rest: (t) -> Response.Raw
+  ) :: Response.Raw do
+    Provider.uses(request, info, Provider.closing(close_or_ended_but_not_both.close), make, rest)
+  end
+
+  pub fn uses(
+    request: Request,
+    info: FnInfo,
+    close_or_ended_but_not_both: Provides(t, :none, :ok | {:error, e}),
+    make: (Request) -> Result(t, Response.Raw),
+    rest: (t) -> Response.Raw
+  ) :: Response.Raw do
+    Provider.uses(request, info, Provider.ending(close_or_ended_but_not_both.ended), make, rest)
+  end
+
+  pub fn kept(
+    _only_close_for_the_app: Provides(t, :none, :none),
+    name: String,
+    make: () -> Result(t, String),
+    rest: (t) -> Result(App, [String])
+  ) :: Result(App, [String]) do
+    Provider.kept(fn _ -> :ok end, name, make, rest)
+  end
+
+  pub fn kept(
+    only_close_for_the_app: Provides(t, :ok | {:error, e}, :none),
+    name: String,
+    make: () -> Result(t, String),
+    rest: (t) -> Result(App, [String])
+  ) :: Result(App, [String]) do
+    let close = only_close_for_the_app.close
+
+    Provider.kept(fn value -> Provider.ended(close, value) end, name, make, rest)
+  end
+
+  # Required by the compiler. Background.open lives with the app, so nothing calls it.
+  pub fn uses(
+    request: Request,
+    info: FnInfo,
+    _note: Measures,
+    make: (Request) -> Result(t, Response.Raw),
+    rest: (t) -> Response.Raw
+  ) :: Response.Raw do
+    Provider.uses(request, info, nil, make, rest)
+  end
+
+  pub fn kept(
+    _note: Measures,
+    name: String,
+    make: () -> Result(Background, String),
+    rest: (Background) -> Result(App, [String])
+  ) :: Result(App, [String]) do
+    Provider.kept(
+      fn work -> Background.close(work) end,
+      name,
+      make,
+      fn work ->
+        with {:ok, app} <- rest(work) do
+          {:ok, %App{app | background: [work | app.background]}}
+        end
+      end
+    )
+  end
+
+  pub fn grouped(note: RouterOptions, routes: [Route]) :: [Route] do
+    let limit = Limit.of(note.limit, note.limit_by)
+
+    List.map(routes ++ Folder.routes(note.folders, note.listed), fn route ->
+      let placed = Fixed.under(
+        Route.around(Route.under(route, note.prefix, note.tag), note.middleware, limit),
+        note.headers
+      )
+
+      if (note.bodies), do: placed, else: %Route{placed | recorded: false}
+    end)
+  end
+
+  pub fn grouped(note: SideOptions, routes: [Route]) :: [Route], do: [Side.route(note, routes)]
+
+  fn document(note: AppOptions, all: [Route]) :: String do
+    let routes = List.filter(all, fn route -> Route.folder(route) == nil end)
+    let title = if (note.title == ""), do: "API", else: note.title
+    let version = if (note.version == ""), do: "0", else: note.version
+
+    Document.text(title, version, RouteTable.sorted(routes), note.on_problem)
+  end
+
+  pub fn opened(note: AppOptions, written: [Route]) :: Result(App, [String]) do
+    let {own, beside} = Side.parted(written)
+
+    case {beside, Side.faults(beside)} do
+      {[], _} -> alone(note, own)
+      {_, []} -> together(note, own, List.flat_map(beside, fn one -> one.side end))
+      {_, faults} -> {:error, faults}
+    end
+  end
+
+  fn together(note: AppOptions, own: [Route], beside: [Side]) :: Result(App, [String]) do
+    let first = alone(note, own)
+    let made = List.map(beside, fn one -> {one.note.name, alone(Side.options(one.note, note), one.routes)} end)
+    let wrong = faults(first) ++ List.flat_map(made, fn one ->
+      let {name, app} = one
+
+      List.map(faults(app), fn why -> "in the side #{name}: #{why}" end)
+    end)
+    let sides = List.flat_map(made, fn one ->
+      case one do
+        {name, {:ok, app}} -> [{name, app}]
+        _ -> []
+      end
+    end)
+
+    case first do
+      {:ok, app} when wrong == [] ->
+        {:ok, Side.joined(app, sides)}
+
+      _ ->
+        let opened = case first do
+          {:ok, app} -> [{"", app}]
+          _ -> []
+        end
+
+        Side.closed(opened ++ sides)
+        {:error, wrong}
+    end
+  end
+
+  fn alone(note: AppOptions, written: [Route]) :: Result(App, [String]) do
+    let given = EntityTag.asked(written, note.etag) ++ Folder.routes(note.folders, note.listed)
+    let {routes, middlewares, unlimited} = Limit.of_app(
+      Limit.of(note.limit, note.limit_by),
+      List.map(given, fn route -> Fixed.ready(route) end),
+      note.middleware
+    )
+    let limits = %Limits{
+      body_bytes: note.body_bytes,
+      run_ms: note.run_ms,
+      stop_ms: note.stop_ms,
+      upload_folder: note.upload_folder,
+      on_exception: note.on_exception,
+      on_problem: note.on_problem
+    }
+    let folder = FileRule.folder_faults(note.upload_folder, routes)
+    let shown = List.map(routes, fn route -> Fixed.under(route, note.headers) end)
+    let docs = if (note.docs), do: Docs.routes(document(note, shown)), else: []
+    let headers = List.map(Fixed.header_faults(note.headers), fn why -> "@Neko.app: #{why}" end)
+
+    # The routes of the app module itself count only when `routers:` names it.
+    let none = case routes do
+      [] -> ["@Neko.app has no route: name in routers: each module that has one, also the module of the app"]
+      _ -> []
+    end
+    let examples = ModelExample.faults(shapes(routes)) ++ folder ++ unlimited ++ headers ++ Hsts.fault(note.hsts_days)
+
+    case {
+      App.new(note.title, routes ++ docs, limits, fn -> Limit.closed(routes) end),
+      cors(note),
+      CookieKeys.of_app(note.cookie_keys, routes)
+    } do
+      {{:ok, _}, {:ok, _}, {:ok, _}} when examples == [] and none != [] ->
+        {:error, none}
+
+      {{:ok, app}, {:ok, cors}, {:ok, keys}} when examples == [] ->
+        {
+          :ok,
+          %App{
+            app | middlewares: middlewares,
+            cors: cors,
+            compress: note.compress,
+            cookie_keys: keys,
+            hsts_days: note.hsts_days,
+            tags: List.any?(app.routes, fn route -> route.etag == true end),
+            shares: List.any?(app.routes, fn route -> route.cache_public end),
+            headers: note.headers
+          }
+        }
+
+      {app, cors, keys} -> {:error, faults(app) ++ faults(cors) ++ faults(keys) ++ examples}
+    end
+  end
+
+  fn faults(made: Result(t, [String])) :: [String] do
+    case made do
+      {:ok, _} -> []
+      {:error, found} -> found
+    end
+  end
+
+  fn cors(note: AppOptions) :: Result(Cors?, [String]) do
+    with {:ok, more} <- Cors.given(note.cors_from) do
+      let cors = %Cors{
+        origins: List.uniq(note.cors ++ more),
+        credentials: note.cors_credentials,
+        headers: note.cors_headers,
+        exposes: note.cors_exposes
+      }
+
+      if (note.cors_from != nil and cors.origins == []), do: {:ok, nil}, else: Cors.of(cors)
+    end
+  end
+
+  fn shapes(routes: [Route]) :: [Shape] do
+    List.flat_map(routes, fn route ->
+      let read = List.map(Route.reads(route), fn one -> one.shape end)
+
+      if (route.gives == nil), do: read, else: read ++ [route.gives]
+    end)
+  end
+end

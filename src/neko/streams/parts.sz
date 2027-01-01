@@ -1,0 +1,87 @@
+from neko import { Response }
+from std.compress import { Compressor, Gzip }
+from std.net.http import { Http, HttpExchange }
+
+# @Neko.stream after its head. The route still runs in its process, and the connection process asks it for each part.
+mod Parts do
+  # :cut when the function failed or was too slow. The client must not take the answer as complete.
+  pub type Told = {:part, Binary} | {:last, Binary} | :cut
+
+  pub struct
+    first: Binary,
+    next: () -> Told,
+    stop: () -> :ok,
+    zipped: Bool = false,
+    file: Bool = false
+
+  pub fn stopped(parts: Parts) :: :ok do
+    let stop = parts.stop
+
+    stop()
+  end
+
+  pub fn told(exchange: HttpExchange, response: Response.Raw, parts: Parts) :: HttpExchange do
+    let begun = Http.start(exchange, response.status, response.headers)
+
+    cond do
+      Http.method(exchange) == "HEAD" ->
+        stopped(parts)
+        Http.finish(begun)
+
+      parts.zipped -> zipped(begun, parts.first, parts, Gzip.compressor())
+
+      true -> plain(begun, parts.first, parts)
+    end
+  end
+
+  fn plain(exchange: HttpExchange, bytes: Binary, parts: Parts) :: HttpExchange do
+    let sent = Http.write(exchange, bytes)
+
+    case following(sent, parts) do
+      {:part, more} -> plain(sent, more, parts)
+      {:last, more} -> Http.finish(Http.write(sent, more))
+      :cut -> Http.give_up(sent)
+    end
+  end
+
+  fn zipped(exchange: HttpExchange, bytes: Binary, parts: Parts, sink coder: Compressor) :: HttpExchange do
+    var mine = coder
+    let ready = Compressor.add(&mine, bytes)
+    let sent = Http.write(Http.write(exchange, ready), Compressor.flush(&mine))
+
+    case following(sent, parts) do
+      {:part, more} ->
+        zipped(sent, more, parts, mine)
+
+      {:last, more} ->
+        let ready = Compressor.add(&mine, more)
+
+        Http.finish(Http.write(Http.write(sent, ready), Compressor.finish(mine)))
+
+      :cut -> Http.give_up(sent)
+    end
+  end
+
+  fn following(sent: HttpExchange, parts: Parts) :: Told do
+    if (sent.failed) do
+      stopped(parts)
+      :cut
+    else
+      let next = parts.next
+
+      next()
+    end
+  end
+
+  pub fn joined(parts: Parts) :: {Binary, Bool}, do: joined(parts, parts.first)
+
+  fn joined(parts: Parts, found: Binary) :: {Binary, Bool} do
+    let next = parts.next
+
+    case next() do
+      {:part, more} -> joined(parts, Binary.concat(found, more))
+      {:last, more} -> {Binary.concat(found, more), true}
+      :cut -> {found, false}
+    end
+  end
+end

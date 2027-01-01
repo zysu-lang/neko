@@ -1,0 +1,291 @@
+from neko import { App }
+from neko.openapi import { Docs }
+from neko.streams import { Later }
+from neko.watching import { Watching }
+from std.os import { Processes, Task }
+from neko.security import { Certificate }
+from std.net.tls import { Tls, TlsConfig }
+from neko.bodies import { Arriving, SentForm }
+from std.net import { Ip, NetError, TcpListeners }
+from std.net.http import { Http, HttpExchange, HttpServerConfig, HttpStop }
+
+mod Server do
+  pub type Error = {:listen, Endpoint, NetError} | :bad_certificate | :udp_port_taken
+
+  type Ports = {TcpListeners, TcpListeners?, [Beside]}
+
+  type Beside = {App, Endpoint, TcpListeners}
+
+  # Serves until asked to stop, and then closes the values of the app. With a certificate it speaks HTTPS and HTTP/3
+  # on the same port. `redirect_port` and the `sides` have no encryption.
+  pub fn run(
+    app: App,
+    endpoint: Endpoint,
+    certificate: Certificate? = nil,
+    redirect_port: Int? = nil,
+    sides: [{App, Endpoint}] = []
+  ) :: Result(:ok, Error) do
+    case opened(endpoint, redirect_port, sides) do
+      {:error, why} ->
+        let close = app.close
+
+        close(0)
+        {:error, why}
+
+      {:ok, {listeners, plain, others}} ->
+        let url = Endpoint.url(%Endpoint{endpoint | port: listeners.port}, certificate != nil)
+
+        Farewell.around(app.limits.stop_ms, fn stop ->
+          Log.info(Docs.place(app, url))
+          with_sides(others, stop, fn ->
+            beside(plain, listeners.port, stop, fn ->
+              serve(app, listeners, certificate: certificate, stop: stop)
+            end)
+          end)
+        end, app.close)
+    end
+  end
+
+  fn opened(endpoint: Endpoint, redirect_port: Int?, sides: [{App, Endpoint}]) :: Result(Ports, Error) do
+    with {:ok, {listeners, plain}} <- own_ports(endpoint, redirect_port) do
+      case side_ports(sides, []) do
+        {:ok, others} ->
+          {:ok, {listeners, plain, others}}
+
+        {:error, why} ->
+          TcpListeners.close(listeners)
+          if (plain != nil), do: TcpListeners.close(plain)
+          {:error, why}
+      end
+    end
+  end
+
+  fn side_ports(sides: [{App, Endpoint}], sink found: [Beside]) :: Result([Beside], Error) do
+    case sides do
+      [] ->
+        {:ok, List.reverse(found)}
+
+      [{app, endpoint} | rest] ->
+        case listening(endpoint) do
+          {:ok, listeners} ->
+            side_ports(rest, [{app, endpoint, listeners} | found])
+
+          {:error, why} ->
+            closed(found)
+            {:error, why}
+        end
+    end
+  end
+
+  fn closed(sides: [Beside]) :: :ok do
+    List.each(sides, fn one ->
+      let {_, _, listeners} = one
+
+      TcpListeners.close(listeners)
+    end)
+  end
+
+  fn with_sides(sides: [Beside], stop: HttpStop?, server: () -> Result(:ok, Error)) :: Result(:ok, Error) do
+    let running = List.map(sides, fn one ->
+      let {app, endpoint, listeners} = one
+
+      Log.info(Docs.place(app, Endpoint.url(%Endpoint{endpoint | port: listeners.port}, false)))
+      Task.async(fn -> Http.serve(listeners, handler(app), config: config(app, stop)) end)
+    end)
+    let served = server()
+
+    List.each(running, fn one -> if (HttpStop.asked?(stop)), do: Task.await(one, -1), else: Task.shutdown(one) end)
+    closed(sides)
+    served
+  end
+
+  fn own_ports(endpoint: Endpoint, redirect_port: Int?) :: Result({TcpListeners, TcpListeners?}, Error) do
+    with {:ok, listeners} <- listening(endpoint) do
+      case redirect_port do
+        nil -> {:ok, {listeners, nil}}
+
+        port ->
+          case listening(%Endpoint{endpoint | port: port}) do
+            {:ok, plain} -> {:ok, {listeners, plain}}
+
+            {:error, why} ->
+              TcpListeners.close(listeners)
+              {:error, why}
+          end
+      end
+    end
+  end
+
+  fn beside(plain: TcpListeners?, port: Int, stop: HttpStop?, server: () -> Result(:ok, Error)) :: Result(:ok, Error) do
+    case plain do
+      nil -> server()
+
+      listeners ->
+        let redirect = Task.async(fn ->
+          Http.serve(listeners, redirecting(port), config: %HttpServerConfig{stop: stop})
+        end)
+        let served = server()
+
+        Task.shutdown(redirect)
+        TcpListeners.close(listeners)
+        served
+    end
+  end
+
+  pub fn serve(
+    app: App,
+    listeners: TcpListeners,
+    certificate: Certificate? = nil,
+    stop: HttpStop? = nil
+  ) :: Result(:ok, Error) do
+    case certificate do
+      nil -> {:ok, Http.serve(listeners, handler(app), config: config(app, stop))}
+
+      found ->
+        case Tls.server(found.chain, found.key) do
+          {:ok, tls} ->
+            Renewal.beside(app.routes, found, tls, fn -> secured(app, listeners, tls, stop) end)
+
+          {:error, _} -> {:error, :bad_certificate}
+        end
+    end
+  end
+
+  # The server takes the largest form of any route, and each route has its own lower limit.
+  fn config(app: App, stop: HttpStop?) :: HttpServerConfig do
+    let usual = %HttpServerConfig{stop: stop, own_fields: app.headers}
+    let largest = List.reduce(app.routes, usual.body_bytes, fn route, most ->
+      case SentForm.of(route, app.limits) do
+        nil -> most
+        form -> Int.max(most, SentForm.whole_bytes(form))
+      end
+    end)
+
+    %HttpServerConfig{usual | body_bytes: largest}
+  end
+
+  fn secured(app: App, listeners: TcpListeners, tls: TlsConfig, stop: HttpStop?) :: Result(:ok, Error) do
+    let served = Http.serve_all(listeners, listeners.port, tls, handler(app), config: config(app, stop))
+
+    Tls.release(tls)
+    case served do
+      :ok -> {:ok, :ok}
+      {:error, :bad_tls_config} -> {:error, :bad_certificate}
+      {:error, :udp_listen} -> {:error, :udp_port_taken}
+    end
+  end
+
+  fn listening(endpoint: Endpoint) :: Result(TcpListeners, Error) do
+    case Endpoint.listen(endpoint) do
+      {:ok, listeners} -> {:ok, listeners}
+      {:error, why} -> {:error, {:listen, endpoint, why}}
+    end
+  end
+
+  # 308 keeps the method and the body.
+  pub fn redirecting(port: Int) :: Http.Handler do
+    fn exchange -> Http.respond(exchange, 308, [{"location", location(exchange, port)}], Binary.new(0)) end
+  end
+
+  fn location(exchange: HttpExchange, port: Int) :: String do
+    let endpoint = if (port == 443), do: "", else: ":#{port}"
+
+    "https://" <> without_port(Http.host(exchange)) <> endpoint <> place(exchange)
+  end
+
+  # A target may be a whole URL. The `*` of OPTIONS has no path.
+  fn place(exchange: HttpExchange) :: String do
+    let path = Http.raw_path(exchange)
+    let query = Http.query(exchange)
+
+    cond do
+      String.starts_with?(Http.target(exchange), "/") -> Http.target(exchange)
+      not String.starts_with?(path, "/") -> ""
+      query == "" -> path
+      true -> path <> "?" <> query
+    end
+  end
+
+  # Colons inside the brackets of an IPv6 address are not a port.
+  fn without_port(host: String) :: String do
+    case String.last_index_of(host, ":") do
+      nil -> host
+      at -> if (String.ends_with?(host, "]")), do: host, else: String.slice(host, 0, at)
+    end
+  end
+
+  pub fn handler(app: App) :: Http.Handler, do: fn exchange -> answered(app, exchange) end
+
+  fn addressed(app: App, exchange: HttpExchange) :: {HttpExchange, Ip.Address?} do
+    if (App.asks_peer?(app)) do
+      case Http.with_peer(exchange) do
+        {known, {address, _}} -> {known, address}
+        {known, nil} -> {known, nil}
+      end
+    else
+      {exchange, nil}
+    end
+  end
+
+  # One process serves many requests. It restores the trace mark, so that no log line goes to the previous one.
+  fn answered(app: App, given: HttpExchange) :: HttpExchange do
+    case app.tracing do
+      [] ->
+        served(app, given)
+
+      _ ->
+        let before = Processes.trace_mark()
+        let left = served(app, given)
+        let _ = Processes.trace_as(before)
+
+        left
+    end
+  end
+
+  fn served(app: App, given: HttpExchange) :: HttpExchange do
+    let {exchange, address} = addressed(app, given)
+
+    # In HTTP/2 and HTTP/3 a WebSocket is an extended CONNECT (RFC 8441).
+    let connects = Http.method(exchange) == "CONNECT" and exchange.extended == "websocket"
+    let incoming = %Dispatch.Incoming{
+      method: if (connects), do: "GET", else: Http.method(exchange),
+      upgrades: connects or Http.has_token?(Http.fields(exchange), "upgrade", "websocket"),
+      path: Http.path(exchange),
+      query: Http.query(exchange),
+      host: Http.host(exchange),
+      scheme: if (Http.secure?(exchange)), do: "https", else: "http",
+      peer: address,
+      headers: Http.fields(exchange)
+    }
+    let answer = Dispatch.answer(app, incoming, Arriving.of(exchange))
+    let response = answer.response
+    let source = answer.source
+    let done = fn status: Int, failed: Bool ->
+      Watching.over(app.watching, incoming, answer, status, failed)
+    end
+
+    case source.held do
+      [left | _] ->
+        case answer.later do
+          # A 200 to a CONNECT would mean that the socket is open.
+          [] when connects and response.status < 300 ->
+            measured(done, 400, Http.respond_text(left, 400, [], "no WebSocket is here"))
+
+          [] ->
+            let status = response.status
+
+            measured(done, status, Http.respond(left, status, response.headers, response.body))
+
+          [found | _] ->
+            measured(done, response.status, Later.said(found, left, response))
+        end
+
+      [] -> given
+    end
+  end
+
+  fn measured(done: (Int, Bool) -> :ok, status: Int, sink sent: HttpExchange) :: HttpExchange do
+    done(status, sent.failed)
+    sent
+  end
+end

@@ -1,0 +1,71 @@
+from std.text import { Json }
+from std.codec import { DecodeError }
+from neko.schemas import { Book, Shape }
+from std.compile.annotations import { TypeName }
+
+mod WrittenPath do
+  pub type Steps = [DecodeError.Step]
+
+  pub fn of(shape: Shape, path: Steps) :: Steps do
+    walked(Map.from_pairs(List.map(shape.parts, fn part -> {Shape.full(part), part} end)), shape.name, path)
+  end
+
+  fn walked(parts: %{String => Book.Part}, name: TypeName, path: Steps) :: Steps do
+    case path do
+      [] ->
+        []
+
+      [first | rest] ->
+        let {named, inside} = named(parts, name, first)
+
+        [named | walked(parts, inside, rest)]
+    end
+  end
+
+  type Named = {DecodeError.Step, TypeName}
+
+  fn named(parts: %{String => Book.Part}, name: TypeName, step: DecodeError.Step) :: Named do
+    case {name, step} do
+      {{:optional, inner}, _} -> named(parts, inner, step)
+      {{:list, inner}, _} -> {step, inner}
+      {{:map, inner}, _} -> {step, inner}
+      {{:tuple, items}, {:index, at}} -> {step, only(List.take(List.drop(items, at), 1))}
+      {{:named, full}, _} -> in_type(Map.get(parts, full), step)
+      _ -> {step, {:other, ""}}
+    end
+  end
+
+  fn in_type(part: Book.Part?, step: DecodeError.Step) :: Named do
+    let found = case {part, step} do
+      {{{:struct, _, _, note, fields}, _}, {:field, name}} ->
+        List.flat_map(fields, fn field ->
+          let {:field, info, own} = field
+
+          if (info.name == name), do: step_to({:field, Json.wire_name(note, info, own)}, info.holds), else: []
+        end)
+
+      {{{:union, _, _, note, variants}, _}, {:variant, name}} ->
+        List.flat_map(variants, fn variant ->
+          let {:variant, info, _, _} = variant
+
+          if (info.tag == name), do: step_to({:variant, Book.wire_name(note, variant)}, only(info.holds)), else: []
+        end)
+
+      _ -> []
+    end
+
+    case found do
+      [one | _] -> one
+      [] -> {step, {:other, ""}}
+    end
+  end
+
+  fn step_to(step: DecodeError.Step, name: TypeName) :: [Named], do: [{step, name}]
+
+  fn only(names: [TypeName]) :: TypeName do
+    case names do
+      [name] -> name
+      _ -> {:other, ""}
+    end
+  end
+end

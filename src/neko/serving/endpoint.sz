@@ -1,0 +1,86 @@
+from std.net import { Ip, NetError, Tcp, TcpListeners }
+
+mod Endpoint do
+  pub struct
+    address: Ip.Address? = nil,
+    port: Int = 8080
+
+  # Names are refused: one may have several addresses, and change.
+  pub fn address(written: String?) :: Result(Ip.Address?, String) do
+    case written do
+      nil -> {:ok, nil}
+
+      "localhost" ->
+        {:error, "address: \"localhost\" is a name, and not an address. Write \"127.0.0.1\", or \"::1\" for IPv6"}
+
+      text ->
+        case Ip.parse(text) do
+          nil ->
+            {
+              :error,
+              "address: \"#{text}\" is not an address. Write one as \"127.0.0.1\" or \"::1\", and the port in port:"
+            }
+
+          found -> {:ok, found}
+        end
+    end
+  end
+
+  pub fn listen(endpoint: Endpoint) :: Result(TcpListeners, NetError) do
+    case endpoint.address do
+      nil -> Tcp.listen(endpoint.port)
+
+      address ->
+        with {:ok, listener} <- Tcp.listen(address, endpoint.port) do
+          {:ok, %TcpListeners{members: [listener], port: listener.port}}
+        end
+    end
+  end
+
+  pub fn url(endpoint: Endpoint, secure: Bool) :: String do
+    let scheme = if (secure), do: "https", else: "http"
+
+    "#{scheme}://#{host(endpoint.address)}:#{endpoint.port}"
+  end
+
+  fn host(address: Ip.Address?) :: String do
+    case address do
+      nil -> "localhost"
+
+      found ->
+        cond do
+          found == Ip.any4() -> written(Ip.loopback())
+          found == Ip.any6() -> written(Ip.loopback6())
+          true -> written(found)
+        end
+    end
+  end
+
+  fn written(address: Ip.Address) :: String do
+    if (Ip.v4?(address)), do: Ip.text(address), else: "[#{Ip.text(address)}]"
+  end
+
+  pub fn refused(endpoint: Endpoint, why: NetError) :: String do
+    "cannot listen on #{shown(endpoint)}: #{reason(endpoint, why)}"
+  end
+
+  pub fn shown(endpoint: Endpoint) :: String do
+    case endpoint.address do
+      nil -> "port #{endpoint.port}"
+      address -> "#{written(address)}:#{endpoint.port}"
+    end
+  end
+
+  fn reason(endpoint: Endpoint, why: NetError) :: String do
+    case why do
+      :address_in_use -> "another program has this port"
+
+      {:errno, 13} when endpoint.port < 1024 -> "a port below 1024 needs a permission that this program does not have"
+
+      # EADDRNOTAVAIL on macOS and on Linux.
+      {:errno, code} when code == 49 or code == 99 -> "this machine does not have this address"
+
+      _ -> "#{why}"
+    end
+  end
+end

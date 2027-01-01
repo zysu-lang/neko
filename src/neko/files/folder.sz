@@ -1,0 +1,238 @@
+from std.os import { Clock }
+from std.net.http import { Http }
+from neko.serving import { Bare, Log }
+from neko.routing import { Problem, Route }
+from neko.parameters import { Precondition }
+from std.compile.annotations import { FnInfo }
+from std.io import { File, FileInfo, IoError }
+from neko import { Headers, Inside, Request, Response }
+
+# Serves the files of a folder. The path comes from a stranger, so the system resolves it inside the folder only, and
+# what may not be seen is a 404.
+mod Folder do
+  fn part_bytes() :: Int, do: 65536
+
+  pub fn routes(folders: [{String, String}], listed: [String]) :: [Route] do
+    let prefixes = List.map(folders, fn folder ->
+      let {prefix, _} = folder
+
+      prefix
+    end)
+    let lost = List.filter(listed, fn one -> not List.member?(prefixes, one) end)
+    let known = List.map(folders, fn folder ->
+      let {prefix, place} = folder
+
+      route(prefix, place, List.member?(listed, prefix), Route.prefix_wrong(prefix))
+    end)
+
+    known ++ List.map(lost, fn one -> route(one, ".", true, ["listed: #{one} is no prefix of folders:"]) end)
+  end
+
+  fn route(prefix: String, place: String, listed: Bool, wrong: [String]) :: Route do
+    let info = %FnInfo{name: if (listed), do: place <> ", listed", else: place, module: "", answer: "", params: []}
+    let route = Route.of(info, "GET", prefix <> "/*path", fn request -> answered(request, place, listed) end)
+
+    %Route{route | kind: {:folder, place}, wrong: wrong}
+  end
+
+  pub fn faults(place: String) :: [String] do
+    let whole = Place.whole(place)
+
+    cond do
+      Place.inside?(whole, Place.whole(".")) or File.exists?(place <> "/zysu.toml") or File.exists?(place <> "/.git") ->
+        ["#{place} has the sources of the program; put what everybody may read in a folder of its own"]
+
+      not File.dir?(place) and kind(place) != :directory ->
+        ["#{place} is not a folder; it was looked for in #{whole}"]
+
+      true ->
+        case File.open_inside(place, ".", fn _ -> {:ok, :ok} end) do
+          {:ok, _} -> []
+          {:error, why} -> ["#{place} cannot be read: #{IoError.show(why)}"]
+        end
+    end
+  end
+
+  fn kind(place: String) :: FileInfo.Kind do
+    case File.info(place) do
+      {:ok, info} -> info.kind
+      {:error, _} -> :other
+    end
+  end
+
+  # By its path, or by a copy or a link with the same name.
+  pub fn shows_key?(place: String, key: String, content: Binary) :: Bool do
+    let name = Place.name(key)
+    let read = File.open_inside(place, if (name == ""), do: ".", else: name, fn file ->
+      with {:ok, info} <- File.info(file) do
+        let same = info.kind == :file and info.size == Binary.size(content)
+
+        File.read_at(file, 0, if (same), do: info.size, else: 0)
+      end
+    end)
+
+    Place.inside?(Place.whole(place), Place.whole(key)) or read == {:ok, content}
+  end
+
+  fn answered(request: Request, place: String, listed: Bool) :: Response.Raw do
+    let asked = Request.find(request.names, "path")
+    let path = if (asked == nil), do: "", else: asked
+    let ends = String.ends_with?(request.path, "/")
+
+    cond do
+      # Without the / at the end, relative links of the page would break.
+      path == "" and not ends -> Problem.not_found()
+
+      hidden?(path) -> Problem.not_found()
+
+      path == "" -> index(request, place, "", listed)
+
+      ends -> index(request, place, path, listed)
+
+      true -> found(request, place, path, Bare.empty(200))
+    end
+  end
+
+  fn index(request: Request, place: String, path: String, listed: Bool) :: Response.Raw do
+    let page = found(request, place, if (path == ""), do: "index.html", else: path <> "/index.html", Bare.empty(200))
+    let names = if (listed and page.status == 404), do: Listing.page(place, path, request.path), else: nil
+
+    if (names == nil), do: page, else: names
+  end
+
+  pub fn downloaded(request: Request, response: Response.Raw) :: Response.Raw do
+    case response.file do
+      nil ->
+        response
+
+      {place, path} ->
+        if (hidden?(path)) do
+          Problem.not_found()
+        else
+          found(request, place, path, %Response.Raw{response | file: nil})
+        end
+    end
+  end
+
+  fn hidden?(path: String) :: Bool do
+    List.any?(String.split(path, "/"), fn piece -> String.starts_with?(piece, ".") end)
+  end
+
+  fn found(request: Request, place: String, path: String, own: Response.Raw) :: Response.Raw do
+    let answer = File.open_inside(place, path, fn file ->
+      with {:ok, info} <- File.info(file) do
+        if (info.kind == :file) do
+          given(request, file, info, FileType.of(path), own)
+        else
+          {:ok, Problem.not_found()}
+        end
+      end
+    end)
+
+    case answer do
+      {:ok, response} ->
+        response
+
+      {:error, why} ->
+        if (absent?(why)) do
+          Problem.not_found()
+        else
+          Log.error("#{place}/#{path} was not read: #{IoError.show(why)}")
+          Problem.internal()
+        end
+    end
+  end
+
+  # Errors caused by the path, which are a 404. ENOENT, ENOTDIR, ELOOP, ENAMETOOLONG and a socket, with the numbers
+  # of Linux and macOS.
+  fn absent?(why: IoError) :: Bool do
+    case why do
+      {:os_error, code} -> List.member?([2, 20, 40, 62, 36, 63, 6, 102], code)
+      _ -> true
+    end
+  end
+
+  fn given(
+    request: Request,
+    file: File.File,
+    info: FileInfo,
+    kind: String,
+    own: Response.Raw
+  ) :: File.Result(Response.Raw) do
+    let version = Version.of(info.modified_ns, info.size)
+
+    # Never in the future, as a file from a fast clock would be.
+    let dates = [
+      {"etag", version.tag},
+      {"last-modified", Http.imf_date(Int.min(version.modified, Clock.now()))},
+      {"cache-control", "no-cache"}
+    ]
+    let headers = [{"content-type", kind}, {"x-content-type-options", "nosniff"}, {"accept-ranges", "bytes"} | dates]
+    let whole = joined(own, headers)
+
+    case if (own.status == 200), do: Version.asked(version, request), else: :whole do
+      :failed ->
+        {:ok, Precondition.response()}
+
+      :not_modified ->
+        {:ok, %Response.Raw{joined(own, dates) | status: 304}}
+
+      :unsatisfiable ->
+        {:ok, Response.with_header(Problem.response(416, "range"), "content-range", "bytes */#{info.size}")}
+
+      :whole ->
+        sent(request, file, whole, 0, info.size)
+
+      {:part, first, past} ->
+        let range = "bytes #{first}-#{past - 1}/#{info.size}"
+
+        sent(
+          request,
+          file,
+          Response.with_header(%Response.Raw{whole | status: 206}, "content-range", range),
+          first,
+          past
+        )
+    end
+  end
+
+  fn joined(own: Response.Raw, headers: [Headers.Header]) :: Response.Raw do
+    %Response.Raw{own | headers: Headers.absent(headers, own.headers) ++ own.headers}
+  end
+
+  fn sent(
+    request: Request,
+    file: File.File,
+    sink head: Response.Raw,
+    first: Int,
+    past: Int
+  ) :: File.Result(Response.Raw) do
+    if (past - first <= part_bytes()) do
+      with {:ok, body} <- File.read_at(file, first, past - first) do
+        {:ok, %Response.Raw{head | body: body}}
+      end
+    else
+      Inside.begun(request, Response.with_header(head, "content-length", "#{past - first}"))
+      if (request.method == "HEAD") do
+        Inside.written(request, Binary.new(0))
+        {:ok, Bare.empty(200)}
+      else
+        parted(request, file, first, past)
+      end
+    end
+  end
+
+  # The last part is the answer. A file that shrinks ends it early, and the client sees that it is incomplete.
+  fn parted(request: Request, file: File.File, at: Int, past: Int) :: File.Result(Response.Raw) do
+    with {:ok, bytes} <- File.read_at(file, at, Int.min(part_bytes(), past - at)) do
+      let next = at + Binary.size(bytes)
+
+      if (next >= past or Binary.size(bytes) == 0) do
+        {:ok, %Response.Raw{Bare.empty(200) | body: bytes}}
+      else
+        Inside.written(request, bytes)
+        parted(request, file, next, past)
+      end
+    end
+  end
+end

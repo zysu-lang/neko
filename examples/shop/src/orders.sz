@@ -1,0 +1,29 @@
+from neko import { Neko }
+
+@Neko.router(prefix: "/orders", tag: "Orders")
+mod Orders do
+  # The orders of who sends the request.
+  @Neko.get("/")
+  pub fn mine(@Neko.depends(Session.current) session: Session, @Neko.depends(Database.pool) db: Store) :: [Order] do
+    List.filter(Store.read(db).orders, fn order -> order.owner == session.user.id end)
+  end
+
+  # Orders something, when there is enough of it.
+  @Neko.post("/", status: 201)
+  pub fn create(
+    @Neko.body order: CreateOrder,
+    @Neko.depends(Session.current) session: Session,
+    @Neko.depends(Database.transaction) db: Store
+  ) :: {:ok, Order} | {:error, :out_of_stock} do
+    # Written before the stock is checked: a 409 undoes the transaction.
+    let tables = Store.read(db)
+    let created = %Order{owner: session.user.id, item: order.item, count: order.count}
+    let left = Map.get_or(tables.stock, order.item, 0) - order.count
+
+    Store.write(
+      db,
+      %Tables{tables | orders: tables.orders ++ [created], stock: Map.put(Map.copy(tables.stock), order.item, left)}
+    )
+    if (left < 0), do: {:error, :out_of_stock}, else: {:ok, created}
+  end
+end

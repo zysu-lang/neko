@@ -1,0 +1,56 @@
+from neko import { App, Response }
+from neko.routing import { Route }
+from std.compile.annotations import { FnInfo }
+
+mod Docs do
+  pub fn place(app: App, url: String) :: String do
+    let open = List.any?(app.routes, fn route -> route.info.module == module() end)
+
+    if (open) do
+      "the documents of the app are at #{url}/docs and #{url}/openapi.json"
+    else
+      "the documents of the app are off, by docs: false"
+    end
+  end
+
+  fn module() :: String, do: "neko.Docs"
+
+  pub fn routes(document: String) :: [Route] do
+    [
+      route("document", "/openapi.json", "application/json", document),
+      route("page", "/docs", "text/html; charset=utf-8", DocsText.page()),
+      route("style", "/docs/page.css", "text/css; charset=utf-8", DocsText.style()),
+      route("script", "/docs/page.js", "text/javascript; charset=utf-8", DocsText.script())
+    ]
+  end
+
+  # The page loads only from this app, and cannot be framed.
+  fn policy() :: String do
+    String.join(
+      [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "connect-src 'self'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'"
+      ],
+      "; "
+    )
+  end
+
+  fn route(name: String, path: String, kind: String, text: String) :: Route do
+    let headers = [
+      {"content-type", kind},
+      {"content-security-policy", policy()},
+      {"x-content-type-options", "nosniff"},
+      {"referrer-policy", "no-referrer"},
+      {"cache-control", "no-cache"}
+    ]
+    let response = %Response.Raw{status: 200, headers: headers, body: Binary.from_string(text)}
+    let info = %FnInfo{name: name, module: module(), answer: "Response", params: []}
+
+    Route.of(info, "GET", path, fn _ -> response end)
+  end
+end

@@ -1,0 +1,6 @@
+[project]
+name = "chat"
+entry = "src/main.sz:Main.main"
+
+[dependencies.neko]
+path = "../.."

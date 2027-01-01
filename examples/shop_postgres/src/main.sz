@@ -1,0 +1,69 @@
+from otel import { Otel, Sample }
+from neko import { Neko, Response }
+from std.os import { Process, Raised }
+
+@Neko.app(
+  title: "Shop with PostgreSQL",
+  version: "1.0",
+  routers: [Users, Orders, Logins],
+  middleware: [RequestLog.timed]
+)
+mod Main do
+  pub type Reason = :not_found | :unauthorized | :out_of_stock | :name_taken | :wrong_login | :too_many | :sessions_away
+
+  # Every reason of this shop. A new one does not compile until it is here.
+  @Neko.on_error
+  pub fn status(reason: Reason) :: Int do
+    case reason do
+      :not_found -> 404
+      :unauthorized -> 401
+      :out_of_stock -> 409
+      :name_taken -> 409
+      :wrong_login -> 401
+      :too_many -> 429
+      :sessions_away -> 503
+    end
+  end
+
+  # Only a database that is away has its own answer.
+  @Neko.on_exception
+  pub fn broke(reason: Raised.Reason, _: String) :: Response(Trouble)? do
+    case reason do
+      :database_away -> Response.of(%Trouble{error: "unavailable"}, status: 503, headers: [{"retry-after", "2"}])
+      _ -> nil
+    end
+  end
+
+  pub fn main(args: [String]) :: :ok do
+    case args do
+      ["routes"] -> Neko.print_routes(Main)
+      ["port", text] -> on_port(String.to_int(text))
+      _ -> served(8080)
+    end
+  end
+
+  # zysu run -- port 8081
+  fn on_port(port: Int?) :: :ok do
+    if (port == nil), do: print("port needs a number"), else: served(port)
+  end
+
+  # With OTEL_EXPORTER_OTLP_ENDPOINT, each request sends a trace there.
+  fn served(port: Int) :: :ok do
+    if (Process.env("OTEL_EXPORTER_OTLP_ENDPOINT") == nil) do
+      Neko.run(Main, port: port)
+    else
+      let {settings, faults} = Otel.from_env(%Otel.Settings{service: "shop", records: Sample.all()})
+
+      List.each(faults, fn fault -> print(fault) end)
+      case Otel.open(settings) do
+        {:ok, otel} ->
+          Neko.run(Main, port: port, trace: otel.tracer)
+          let _ = Otel.close(otel, 300)
+
+          :ok
+
+        {:error, why} -> print(why)
+      end
+    end
+  end
+end

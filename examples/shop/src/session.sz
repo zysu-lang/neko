@@ -1,0 +1,22 @@
+from neko import { Neko }
+from std.crypto import { Secret }
+
+mod Session do
+  pub struct user: User
+
+  # Who sends the request. A real shop keeps its tokens in a database.
+  @Neko.provides(once: :request)
+  pub fn current(
+    # In this shop it is: token-of-ana
+    @Neko.credential(scheme: :bearer) token: String,
+    @Neko.depends(Database.pool) db: Store
+  ) :: {:ok, Session} | {:error, :unauthorized} do
+    let ana = Users.find(db, 7)
+
+    cond do
+      ana == nil -> {:error, :unauthorized}
+      Secret.same?(token, "token-of-ana") -> {:ok, %Session{user: ana}}
+      true -> {:error, :unauthorized}
+    end
+  end
+end

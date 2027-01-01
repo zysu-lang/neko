@@ -1,0 +1,76 @@
+from neko import { Neko }
+from std.os import { Processes }
+
+# Gives the tracer to processes started by a `once: :app` function, which runs before the tracer is known.
+mod Background do
+  type Message = {:known, Tracing.Teller?} | {:tracer, Reply(Tracing.Teller?)}
+
+  pub struct
+    hidden keeper: Pid(Message),
+    hidden opener: AnyPid
+
+  # Use @Neko.depends(Background.open).
+  @Neko.measures(once: :app)
+  pub fn open() :: Background do
+    let keeper: Pid(Message) = spawn fn -> unknown([]) end
+
+    %Background{keeper: keeper, opener: self()}
+  end
+
+  # The tracer of `trace:`, or nil without one. It waits until the app is open, so never call it, or wait for a
+  # process that does, inside a `once: :app` function. That fails after `wait_ms`, or never with -1.
+  pub fn tracer(work: Background, wait_ms: Int = 30000) :: Tracing.Teller? do
+    if (work.opener == self()) do
+      raise(
+        :not_open_yet,
+        "Background.tracer is for a process that the function starts, and not for the function itself"
+      )
+    end
+
+    case try_call(work.keeper, fn asker -> {:tracer, asker} end, timeout: wait_ms) do
+      {:ok, found} -> found
+
+      {:error, _} ->
+        if (Processes.exit_reason(work.keeper) == nil) do
+          raise(
+            :not_open_yet,
+            "the app was not open after #{wait_ms} ms: does a function with once: :app wait for a process that asks for " <>
+              "Background.tracer?"
+          )
+        else
+          nil
+        end
+    end
+  end
+
+  pub fn told(work: Background, teller: Tracing.Teller?) :: :ok do
+    send work.keeper, {:known, teller}
+    :ok
+  end
+
+  pub fn close(work: Background) :: :ok do
+    Processes.kill(work.keeper)
+    :ok
+  end
+
+  fn unknown(asked: [Reply(Tracing.Teller?)]) :: :ok receives Message do
+    receive do
+      {:tracer, asker} ->
+        unknown([asker | asked])
+
+      {:known, teller} ->
+        List.each(asked, fn one -> reply one, copy teller end)
+        known(copy teller)
+    end
+  end
+
+  fn known(teller: Tracing.Teller?) :: :ok receives Message do
+    receive do
+      {:tracer, asker} ->
+        reply asker, copy teller
+        known(teller)
+
+      {:known, other} -> known(other)
+    end
+  end
+end

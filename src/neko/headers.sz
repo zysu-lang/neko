@@ -1,0 +1,15 @@
+mod Headers do
+  pub type Header = {String, String}
+
+  pub fn has?(headers: [Header], name: String) :: Bool, do: List.any?(headers, fn one -> lower(one) == name end)
+
+  pub fn absent(headers: [Header], there: [Header]) :: [Header] do
+    if (there == []), do: headers, else: List.filter(headers, fn one -> not has?(there, lower(one)) end)
+  end
+
+  pub fn lower(header: Header) :: String do
+    let {name, _} = header
+
+    String.lower(name)
+  end
+end

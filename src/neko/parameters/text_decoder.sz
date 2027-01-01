@@ -1,0 +1,116 @@
+from std.text import { Json }
+from std.codec import { Codec, Decoder, DecodeError }
+
+mod TextDecoder do
+  pub struct
+    text: String,
+    octets: Binary? = nil
+
+  pub fn of_octets(octets: Binary) :: TextDecoder, do: %TextDecoder{text: "", octets: octets}
+
+  pub fn new(text: String) :: TextDecoder, do: %TextDecoder{text: text}
+
+  pub fn expected(d: TextDecoder, wanted: String) :: DecodeError do
+    %DecodeError{reason: {:expected, wanted, "\"" <> d.text <> "\""}}
+  end
+
+  # The expected type in JSON Schema, found by decoding nothing.
+  pub fn asked(error: DecodeError) :: String do
+    case error.reason do
+      {:expected, "an integer", _} -> "integer"
+      {:expected, "a number", _} -> "number"
+      {:expected, "true or false", _} -> "boolean"
+      _ -> "string"
+    end
+  end
+
+  pub fn unfit(what: String) :: DecodeError do
+    %DecodeError{reason: {:message, what <> " cannot be read from one text"}}
+  end
+end
+
+impl Decoder, for: TextDecoder do
+  annotations struct_note: Codec.NoNote, type_note: Json.UnionOptions,
+              field_note: Codec.NoNote, variant_note: Json.VariantOptions
+
+  compile fn field_key(record, field, note), do: field.name
+
+  compile fn variant_key(union, variant, note), do: Json.variant_name(union, variant, note)
+
+  fn null?(inout d), do: false
+
+  fn bool(inout d) do
+    case d.text do
+      "true" -> {:ok, true}
+      "false" -> {:ok, false}
+      _ -> {:error, TextDecoder.expected(d, "true or false")}
+    end
+  end
+
+  fn int(inout d) do
+    case String.to_int(d.text) do
+      nil -> {:error, TextDecoder.expected(d, "an integer")}
+      number -> {:ok, number}
+    end
+  end
+
+  fn uint64(inout d), do: {:error, TextDecoder.unfit("a UInt64")}
+
+  fn float(inout d) do
+    case String.to_float(d.text) do
+      nil -> {:error, TextDecoder.expected(d, "a number")}
+      number -> {:ok, number}
+    end
+  end
+
+  fn string(inout d), do: if (d.octets == nil), do: {:ok, d.text}, else: {:error, TextDecoder.expected(d, "a text")}
+
+  fn binary(inout d) do
+    case d.octets do
+      nil -> {:error, TextDecoder.unfit("a Binary")}
+      octets -> {:ok, octets}
+    end
+  end
+
+  fn begin_list(inout d), do: {:error, TextDecoder.unfit("a list")}
+
+  fn next_element(inout d), do: {:ok, false}
+
+  fn begin_map(inout d), do: {:error, TextDecoder.unfit("a map")}
+
+  fn next_key(inout d), do: {:ok, nil}
+
+  fn begin_record(inout d, name, note), do: {:error, TextDecoder.unfit(name)}
+
+  fn next_field(inout d), do: {:ok, false}
+
+  fn key_length(d), do: String.byte_size(d.text)
+
+  fn key_equals?(d, key), do: d.text == key
+
+  fn key_text(d), do: d.text
+
+  fn skip_value(inout d), do: {:ok, :ok}
+
+  fn end_record(inout d), do: {:ok, :ok}
+
+  fn begin_variant(inout d, union, note), do: {:error, TextDecoder.unfit(union)}
+
+  fn payload(inout d, shape, payloads, note), do: {:ok, :ok}
+
+  fn end_variant(inout d, shape, note), do: {:ok, :ok}
+
+  fn begin_enum(inout d, union, note), do: {:ok, :ok}
+
+  fn kind(d), do: :string
+
+  fn number_text(inout d) do
+    if (d.octets == nil), do: {:ok, d.text}, else: {:error, TextDecoder.expected(d, "a number")}
+  end
+
+  fn uncommon?(d), do: false
+
+  fn error(d, message), do: %DecodeError{reason: {:message, message}}
+
+  fn error_for(d, reason), do: %DecodeError{reason: reason}
+end

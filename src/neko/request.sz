@@ -1,0 +1,52 @@
+from std.net import { Ip }
+from std.net.http import { Http }
+from neko.parameters import { Pairs }
+
+# What a client asked. The body is apart: @Neko.body in a route, `Middleware.body(next)` in a middleware.
+# Printing the whole request hides its query and headers. Printing `request.headers` does not.
+mod Request do
+  pub struct
+    method: String,
+    path: String,
+    names: [{String, String}] = [],
+    # As the program wrote it, "/orders/:order". "" in a middleware of the app, which runs before the route is
+    # known.
+    route: String = "",
+    hidden query: [{String, String}] = [],
+    # As the client wrote it, still encoded and without the ?.
+    hidden raw_query: String = "",
+    hidden headers: [{String, String}] = [],
+    host: String = "",
+    scheme: String = "http",
+    # The real client, also behind a proxy of `proxy:`. nil when the connection is gone.
+    client: Ip.Address? = nil,
+    # Empty in a route. A list, so that a copy is only a pointer.
+    hidden inside: [Inside] = []
+
+  # The value of `:id` or `*rest`. It raises for a name that the route does not have.
+  pub fn name(request: Request, name: String) :: String do
+    let value = find(request.names, name)
+
+    if (value == nil), do: raise(:no_such_name, "the path of this route has no :#{name}"), else: value
+  end
+
+  pub fn find(pairs: [{String, String}], name: String) :: String? do
+    case pairs do
+      [] -> nil
+      [{found, value} | _] when found == name -> value
+      [_ | rest] -> find(rest, name)
+    end
+  end
+
+  pub fn all(pairs: [{String, String}], name: String) :: [String] do
+    List.flat_map(pairs, fn pair ->
+      let {found, value} = pair
+
+      if (found == name), do: [copy value], else: []
+    end)
+  end
+
+  pub fn cookies(request: Request) :: [{String, String}] do
+    List.flat_map(Http.values_named(request.headers, "cookie", []), fn text -> Pairs.cookies(text) end)
+  end
+end

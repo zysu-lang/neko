@@ -1,0 +1,22 @@
+from neko import { Response }
+from neko.schemas import { Shape }
+from std.net.http import { Answer }
+
+# What a route may give: a value of a type with an Answer, or a Response with one.
+protocol Replied do
+  fn raw(value: self, usual: Int) :: Response.Raw
+
+  fn shape(type self) :: Shape
+end
+
+impl Replied, for: t when t: Answer do
+  fn raw(value, usual), do: Response.raw(Response.of(value), usual: usual)
+
+  fn shape(type self), do: Shape.answered(Shape.of(t), Answer.kind(t))
+end
+
+impl Replied, for: Response(t) when t: Answer do
+  fn raw(value, usual), do: Response.raw(value, usual: usual)
+
+  fn shape(type self), do: Shape.answered(Shape.of(t), Answer.kind(t))
+end

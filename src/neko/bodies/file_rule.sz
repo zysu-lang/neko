@@ -1,0 +1,92 @@
+from std.io import { IoError }
+from std.form import { Upload }
+from neko.routing import { Route }
+
+mod FileRule do
+  pub struct
+    max_bytes: Int,
+    types: [String],
+    max_files: Int,
+    many: Bool = false
+
+  pub fn takes?(rule: FileRule, content_type: String) :: Bool do
+    let kind = kind(content_type)
+
+    rule.types == [] or List.any?(rule.types, fn one -> fits?(String.lower(one), kind) end)
+  end
+
+  # Whether the content contradicts the declared type. Only for the image types that `Upload` recognizes.
+  pub fn lies?(rule: FileRule, upload: Upload) :: Bool do
+    let known = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+    rule.types != [] and List.member?(known, kind(upload.content_type)) and not Upload.image?(upload)
+  end
+
+  fn kind(content_type: String) :: String do
+    case String.split_once(String.lower(content_type), ";") do
+      nil -> String.trim(String.lower(content_type))
+      {first, _} -> String.trim(first)
+    end
+  end
+
+  fn fits?(wanted: String, kind: String) :: Bool do
+    if (String.ends_with?(wanted, "/*")) do
+      String.starts_with?(kind, String.slice(wanted, 0, String.byte_size(wanted) - 1))
+    else
+      wanted == kind
+    end
+  end
+
+  pub fn faults(rule: FileRule, name: String) :: [String] do
+    let wrong = List.filter(rule.types, fn one ->
+      let good = case String.split(one, "/") do
+        [kind, rest] -> kind != "" and kind != "*" and rest != ""
+        _ -> false
+      end
+
+      not good
+    end)
+    let size = if (rule.max_bytes > 0), do: [], else: ["max_bytes of #{name} has to be more than 0"]
+    let count = if (rule.max_files > 0), do: [], else: ["max_files of #{name} has to be more than 0"]
+
+    size ++ count ++
+      List.map(wrong, fn one -> "\"#{one}\" is not a type of file; write one as \"image/png\" or \"image/*\"" end)
+  end
+
+  pub fn folder_faults(folder: String, routes: [Route]) :: [String] do
+    if (List.any?(routes, fn route -> List.any?(route.seen, fn one -> one.file != nil end) end)) do
+      case Upload.new(folder) do
+        {:ok, upload} ->
+          let _ = Upload.drop(upload)
+
+          []
+
+        {:error, why} -> ["@Neko.app: upload_folder: nothing can be written in #{folder}: #{IoError.show(why)}"]
+      end
+    else
+      []
+    end
+  end
+end
+
+protocol Filed do
+  fn many?(type self) :: Bool
+  fn taken(type self, uploads: [Upload]) :: self?
+end
+
+impl Filed, for: Upload do
+  pub fn many?(type self), do: false
+
+  pub fn taken(type self, uploads) do
+    case uploads do
+      [first | _] -> first
+      [] -> nil
+    end
+  end
+end
+
+impl Filed, for: [Upload] do
+  pub fn many?(type self), do: true
+
+  pub fn taken(type self, uploads), do: uploads
+end

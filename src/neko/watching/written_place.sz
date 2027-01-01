@@ -1,0 +1,89 @@
+from std.text import { Json }
+from neko.routing import { Route }
+from neko.schemas import { Book, Shape }
+
+# The path of an error, safe for the log. The client may invent field names, so only names known to the program are
+# shown.
+mod WrittenPlace do
+  pub fn names(route: Route) :: [String] do
+    let headers = ["content-type", "content-encoding"]
+
+    List.uniq(headers ++ List.flat_map(route.seen, fn one ->
+      [one.name | List.flat_map(one.shape.parts, fn part ->
+        let {wire, _} = part
+
+        of_type(wire)
+      end)]
+    end))
+  end
+
+  fn of_type(wire: Shape.Wire) :: [String] do
+    case wire do
+      {:struct, _, _, note, fields} ->
+        List.flat_map(fields, fn one ->
+          let {:field, info, own} = one
+
+          if (own.skip), do: [], else: [info.name, Json.wire_name(note, info, own)]
+        end)
+
+      {:union, _, _, note, variants} ->
+        [Json.tag_name(note), "value", "values" | List.flat_map(variants, fn one ->
+          let {:variant, info, _, _} = one
+
+          [info.tag, Book.wire_name(note, one)]
+        end)]
+    end
+  end
+
+  # "spec.probe.#unknown", "items[0].price", "labels[#]".
+  pub fn shown(path: String, names: [String]) :: String do
+    if (List.member?(names, path)), do: copy path, else: pieces(path, names)
+  end
+
+  fn pieces(path: String, names: [String]) :: String do
+    # The text in quotes is a map key or an invented name, and may have any character, so nothing after it is
+    # read.
+    case String.split_once(path, "[\"") do
+      {first, _} -> known(first, names) <> "[#]"
+      nil -> known(path, names)
+    end
+  end
+
+  fn known(path: String, names: [String]) :: String do
+    if (path == ""), do: "", else: String.join(List.map(String.split(path, "."), fn one -> piece(one, names) end), ".")
+  end
+
+  # A name, then list positions as "[0]" or an alternative as "(card)".
+  fn piece(written: String, names: [String]) :: String do
+    let {name, rest} = parted(written)
+    let first = if (name == "" or List.member?(names, name)), do: name, else: "#unknown"
+
+    first <> after_name(rest, names)
+  end
+
+  fn parted(written: String) :: {String, String} do
+    let size = String.byte_size(written)
+    let at = List.find(List.range(0, size), fn n -> List.member?(["[", "("], String.slice(written, n, 1)) end)
+    let cut = if (at == nil), do: size, else: at
+
+    {String.slice(written, 0, cut), String.slice(written, cut, size - cut)}
+  end
+
+  fn after_name(rest: String, names: [String]) :: String do
+    let end_mark = if (String.starts_with?(rest, "[")), do: "]", else: ")"
+
+    if (rest == "") do
+      ""
+    else
+      case String.split_once(String.slice(rest, 1, String.byte_size(rest) - 1), end_mark) do
+        {inside, more} when end_mark == "]" and String.to_int(inside) != nil ->
+          "[#{inside}]" <> after_name(more, names)
+
+        {inside, more} when end_mark == ")" and List.member?(names, inside) ->
+          "(#{inside})" <> after_name(more, names)
+
+        _ -> "#unknown"
+      end
+    end
+  end
+end

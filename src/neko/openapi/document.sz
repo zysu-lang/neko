@@ -1,0 +1,254 @@
+from std.text import { Json }
+from std.net.http import { Kind }
+from neko.parameters import { Seen }
+from neko import { Response, Shaped }
+from neko.serving import { Compression }
+from neko.routing import { Route, RoutePath }
+from neko.schemas import { Book, ModelExample, Names, Node, Schema, Shape }
+
+mod Document do
+  pub fn text(title: String, version: String, routes: [Route], own: Shaped.Own?) :: String do
+    case Json.encode(of(title, version, routes, own)) do
+      {:ok, written} -> written
+      {:error, _} -> "{}"
+    end
+  end
+
+  pub fn of(title: String, version: String, routes: [Route], own: Shaped.Own?) :: Node do
+    let info = Schema.object([{"title", Schema.text(title)}, {"version", Schema.text(version)}])
+    let errors = ErrorDocument.of(own, routes)
+    let asked = List.flat_map(routes, fn route ->
+      List.map(Route.hears(route), fn one -> {one.shape, one.closed} end)
+    end)
+    let open = Book.of(
+      List.flat_map(routes, fn route -> List.map(Route.hears(route), fn one -> one.shape end) end),
+      List.flat_map(routes, fn route -> if (route.gives == nil), do: [], else: [route.gives] end) ++
+        ErrorDocument.shapes(errors, routes)
+    )
+    let book = Book.closing(open, asked)
+    let paths = paths(book, errors, List.zip(routes, identifiers(routes)), Schema.object([]))
+    let schemas = {"schemas", Schema.object(Book.components(book, paths))}
+    let schemes = Security.schemes(List.flat_map(routes, fn route -> route.seen end))
+    let security = if (schemes == []), do: [], else: [{"securitySchemes", Schema.object(schemes)}]
+
+    Schema.object(
+      [
+        {"openapi", Schema.text("3.1.0")},
+        {"info", info},
+        {"paths", paths},
+        {"components", Schema.object([schemas | security])}
+      ]
+    )
+  end
+
+  fn paths(book: Book, errors: ErrorDocument, routes: [{Route, String}], found: Node) :: Node do
+    case routes do
+      [] ->
+        found
+
+      [{route, identifier} | rest] ->
+        let path = braced(route.path)
+        let added = [{String.lower(route.method), operation(book, errors, route, identifier)}]
+
+        paths(book, errors, rest, Schema.extended(found, [{path, joined(Node.get(found, path), added)}]))
+    end
+  end
+
+  fn joined(methods: Node?, added: [{String, Node}]) :: Node do
+    if (methods == nil), do: Schema.object(added), else: Schema.extended(methods, added)
+  end
+
+  # /users/:id:invite is /users/{id}:invite. *rest becomes a plain name: OpenAPI has nothing for it.
+  fn braced(path: String) :: String do
+    let pieces = List.map(RoutePath.split(RoutePath.numbered(path)), fn piece ->
+      let {name, verb} = RoutePath.parted(piece)
+
+      if (named?(piece)), do: "{#{name}}#{verb}", else: piece
+    end)
+
+    "/" <> String.join(pieces, "/")
+  end
+
+  fn named?(piece: String) :: Bool, do: String.starts_with?(piece, ":") or String.starts_with?(piece, "*")
+
+  fn operation(book: Book, errors: ErrorDocument, route: Route, identifier: String) :: Node do
+    let seen = Seen.merged(Route.reads(route))
+    let parameters = List.filter(seen, fn one -> Seen.parameter?(one) end)
+    let bodies = List.filter(seen, fn one -> one.place == "body" and route.method != "GET" end)
+    let tags = if (route.tag == ""), do: [], else: [{"tags", Schema.texts([route.tag])}]
+    let body = if (Route.has_form?(route)) do
+      [{"requestBody", FormDocument.body(book, seen)}]
+    else
+      List.map(bodies, fn one -> {"requestBody", request_body(book, one)} end)
+    end
+
+    Schema.object(
+      [{"operationId", Schema.text(identifier)}] ++ tags ++ Doc.operation(route.info.doc) ++ Security.needed(seen) ++
+        [{"parameters", {:array, List.map(parameters, fn one -> parameter(book, route, one) end)}}] ++ body ++
+        talked(book, route) ++ [{"responses", responses(book, errors, route)}]
+    )
+  end
+
+  # OpenAPI cannot describe a WebSocket, so these are extensions.
+  fn talked(book: Book, route: Route) :: [{String, Node}] do
+    case List.find(route.seen, fn one -> one.place == "connection" end) do
+      nil ->
+        []
+
+      %Seen{shape: asked, news: news} ->
+        let of_server = if (news == nil), do: [], else: [{"server", Book.schema(book, news.name)}]
+
+        [{"x-socket", Schema.object([{"page", Book.schema(book, asked.name)} | of_server])}]
+    end
+  end
+
+  # OpenAPI cannot describe a parameter with slashes.
+  fn parameter(book: Book, route: Route, seen: Seen) :: Node do
+    let written = Seen.parameter(seen, book)
+    let rest = seen.place == "path" and String.ends_with?(RoutePath.numbered(route.path), "*" <> seen.name)
+
+    if (rest), do: Schema.extended(written, [{"x-rest", {:bool, true}}]), else: written
+  end
+
+  fn identifiers(routes: [Route]) :: [String] do
+    Names.distinct(List.map(routes, fn route -> identifier(route) end))
+  end
+
+  fn identifier(route: Route) :: String do
+    let pieces = List.map(RoutePath.split(route.path), fn piece ->
+      let {name, verb} = RoutePath.parted(piece)
+      let shown = if (name == "_"), do: "any", else: name
+
+      if (named?(piece)), do: "by_#{shown}#{String.replace(verb, ":", "_")}", else: piece
+    end)
+
+    String.replace(String.join([String.lower(route.method) | pieces], "_"), "-", "_")
+  end
+
+  fn request_body(book: Book, seen: Seen) :: Node do
+    let content = if (seen.raw) do
+      Schema.object([{"*/*", media(octets("*/*"), [])}])
+    else
+      json(Book.schema(book, seen.shape.name), ModelExample.choices(book, seen.shape.name))
+    end
+
+    # A Media body may be empty.
+    let required = {"required", {:bool, seen.required and not seen.raw}}
+
+    Schema.object(Schema.described(seen.doc) ++ [required, {"content", content}])
+  end
+
+  fn json(schema: Node, examples: [{String, Node}]) :: Node do
+    Schema.object([{"application/json", media(schema, examples)}])
+  end
+
+  fn media(schema: Node, examples: [{String, Node}]) :: Node do
+    let named = List.map(examples, fn one ->
+      let {name, value} = one
+
+      {name, Schema.object([{"value", value}])}
+    end)
+
+    Schema.object([{"schema", schema} | if (named == []), do: [], else: [{"examples", Schema.object(named)}]])
+  end
+
+  fn responses(book: Book, errors: ErrorDocument, route: Route) :: Node do
+    Schema.object([with_headers(good(book, route), route)] ++ ErrorDocument.responses(errors, book, route))
+  end
+
+  fn with_headers(answer: {String, Node}, route: Route) :: {String, Node} do
+    let {status, node} = answer
+    let place = {"location", Schema.object([{"schema", Schema.typed("string")}])}
+    let moved = if (moves?(route)), do: [place], else: []
+    let shown = moved ++ List.map(route.headers ++ route.cached, fn header ->
+      let {name, value} = header
+      let schema = Schema.object([{"type", Schema.text("string")}, {"const", Schema.text(value)}])
+
+      {String.lower(name), Schema.object([{"schema", schema}])}
+    end)
+
+    if (shown == []), do: answer, else: {status, Schema.extended(node, [{"headers", Schema.object(shown)}])}
+  end
+
+  fn good(book: Book, route: Route) :: {String, Node} do
+    let status = "#{route.status}"
+
+    case route.gives do
+      _ when route.kind == :socket -> {"101", said("A WebSocket is open")}
+
+      _ when written?(route) ->
+        let content = Schema.object(
+          [{Route.content_type(route), Schema.object([{"schema", octets(Route.content_type(route))}])}]
+        )
+
+        {status, Schema.object([{"description", Schema.text("Written in parts")}, {"content", content}])}
+
+      nil ->
+        {status, said("An answer of its own form")}
+
+      shape ->
+        cond do
+          # OpenAPI cannot describe one event, so the schema is the one of its data.
+          route.kind == :events ->
+            let events = Schema.object(
+              [{"text/event-stream", Schema.object([{"schema", Book.schema(book, shape.name)}])}]
+            )
+
+            {
+              status,
+              Schema.object(
+                [{"description", Schema.text("Events, each one with this in its data")}, {"content", events}]
+              )
+            }
+
+          shape.kind != nil -> valued(book, route, shape.kind, shape)
+
+          true -> {status, said("An answer of its own form")}
+        end
+    end
+  end
+
+  fn valued(book: Book, route: Route, kind: Kind, shape: Shape) :: {String, Node} do
+    let status = "#{Response.usual_status(kind, route.status)}"
+
+    case kind.content do
+      nil ->
+        {status, said(if (moves?(route)), do: "Another address", else: "Done, with nothing to say")}
+
+      content ->
+        let known = content == "application/json"
+        let schema = if (known), do: Book.schema(book, shape.name), else: octets(content)
+        let examples = if (known), do: ModelExample.choices(book, shape.name), else: []
+
+        {
+          status,
+          Schema.object(
+            [{"description", Schema.text("OK")}, {"content", Schema.object([{content, media(schema, examples)}])}]
+          )
+        }
+    end
+  end
+
+  fn written?(route: Route) :: Bool do
+    case route.kind do
+      {:stream, _} -> true
+      _ -> false
+    end
+  end
+
+  fn moves?(route: Route) :: Bool do
+    let shape = route.gives
+    let kind = if (shape == nil), do: nil, else: shape.kind
+
+    kind != nil and kind.status == 303
+  end
+
+  fn octets(content: String) :: Node do
+    let text = {"type", Schema.text("string")}
+    let plain = Compression.text?(content)
+
+    Schema.object(if (plain), do: [text], else: [text, {"format", Schema.text("binary")}])
+  end
+
+  fn said(text: String) :: Node, do: Schema.object([{"description", Schema.text(text)}])
+end

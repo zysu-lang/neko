@@ -1,0 +1,194 @@
+from neko import { Response }
+from std.compress import { Gzip }
+from std.net.http import { Http }
+
+# Gzip for clients that accept it (RFC 9110, 8.4 and 12.5.3).
+mod Compression do
+  fn least_bytes() :: Int, do: 1024
+
+  # A compressed body needs its own strong ETag (RFC 9110, 8.8.3): "v1" goes out as "v1~gzip". `own_tags` removes
+  # the mark from what the client sends back.
+  fn mark() :: String, do: "~gzip\""
+
+  pub fn coded(sink response: Response.Raw, headers: [{String, String}]) :: Response.Raw do
+    let accepted = Http.field_of(headers, "accept-encoding")
+
+    cond do
+      response.status == 304 -> not_modified(response, headers)
+      not fits?(response) -> response
+      not taken?(accepted) -> varied(response)
+      true -> smaller(varied(response))
+    end
+  end
+
+  pub fn beginning(sink response: Response.Raw, headers: [{String, String}]) :: {Response.Raw, Bool} do
+    cond do
+      settled?(response) -> {response, false}
+      not taken?(Http.field_of(headers, "accept-encoding")) -> {varied(response), false}
+      true -> {gzipped(varied(response), ["accept-ranges", "content-length"]), true}
+    end
+  end
+
+  # If-Range keeps the mark: a range of the plain body cannot complete a compressed one.
+  pub fn own_tags(headers: [{String, String}]) :: [{String, String}] do
+    List.map(headers, fn header ->
+      case header do
+        {name, value} when name == "if-none-match" or name == "if-match" ->
+          {name, String.replace(value, mark(), "\"")}
+
+        other -> other
+      end
+    end)
+  end
+
+  fn fits?(response: Response.Raw) :: Bool do
+    let whole = response.status != 206 and response.status != 204 and response.status != 205
+
+    whole and not settled?(response) and Binary.size(response.body) >= least_bytes() and
+      text?(Http.field_of(lowered(response.headers), "content-type"))
+  end
+
+  fn settled?(response: Response.Raw) :: Bool do
+    Response.has_header?(response, "content-encoding") or has_token?(response, "cache-control", "no-transform")
+  end
+
+  pub fn text?(content_type: String?) :: Bool do
+    if (content_type == nil) do
+      false
+    else
+      let kind = String.lower(String.trim(before(content_type, ";")))
+
+      (String.starts_with?(kind, "text/") and kind != "text/event-stream") or String.ends_with?(kind, "+json") or String.ends_with?(kind, "+xml") or List.member?(
+        ["application/json", "application/x-ndjson", "application/javascript", "application/xml", "application/wasm"],
+        kind
+      )
+    end
+  end
+
+  fn before(text: String, sign: String) :: String do
+    case String.split_once(text, sign) do
+      nil -> text
+      {first, _} -> first
+    end
+  end
+
+  fn smaller(sink response: Response.Raw) :: Response.Raw do
+    let body = Gzip.compress(response.body)
+
+    if (Binary.size(body) >= Binary.size(response.body)) do
+      response
+    else
+      %Response.Raw{gzipped(response, ["accept-ranges"]) | body: body}
+    end
+  end
+
+  # Drops the headers that are true only of the plain body, such as ranges.
+  fn gzipped(sink response: Response.Raw, without: [String]) :: Response.Raw do
+    let kept = List.filter(response.headers, fn header ->
+      let {name, _} = header
+
+      not List.member?(without, String.lower(name))
+    end)
+
+    %Response.Raw{response | headers: marked(kept) ++ [{"content-encoding", "gzip"}]}
+  end
+
+  fn marked(headers: [{String, String}]) :: [{String, String}] do
+    List.map(headers, fn header ->
+      let {name, value} = header
+
+      if (String.lower(name) == "etag"), do: {name, marked_tag(value)}, else: {name, value}
+    end)
+  end
+
+  # A weak tag covers every encoding already.
+  fn marked_tag(tag: String) :: String do
+    let strong = String.starts_with?(tag, "\"") and String.ends_with?(tag, "\"") and String.byte_size(tag) > 1
+
+    if (strong), do: String.slice(tag, 0, String.byte_size(tag) - 1) <> mark(), else: tag
+  end
+
+  # A 304 has the tag of its 200 (15.4.5), which is the one that the client sent.
+  fn not_modified(sink response: Response.Raw, headers: [{String, String}]) :: Response.Raw do
+    let tag = Http.field_of(lowered(response.headers), "etag")
+    let known = Http.field_of(headers, "if-none-match")
+
+    if (tag != nil and known != nil and String.contains?(known, marked_tag(tag)) and marked_tag(tag) != tag) do
+      varied(%Response.Raw{response | headers: marked(response.headers)})
+    else
+      response
+    end
+  end
+
+  # Plain answers say it too, or a cache would give gzip to a client that does not accept it.
+  fn varied(sink response: Response.Raw) :: Response.Raw do
+    let said = has_token?(response, "vary", "accept-encoding") or has_token?(response, "vary", "*")
+
+    if (said), do: response, else: Response.with_header(response, "vary", "Accept-Encoding")
+  end
+
+  fn has_token?(response: Response.Raw, name: String, token: String) :: Bool do
+    Http.has_token?(lowered(response.headers), name, token)
+  end
+
+  fn lowered(headers: [{String, String}]) :: [{String, String}] do
+    List.map(headers, fn header ->
+      let {name, value} = header
+
+      {String.lower(name), value}
+    end)
+  end
+
+  fn taken?(accepted: String?) :: Bool do
+    if (accepted == nil) do
+      false
+    else
+      let codings = List.map(String.split(accepted, ","), &coding/1)
+      let any = weight(codings, "*", 0)
+      let gzip = weight(codings, "gzip", weight(codings, "x-gzip", any))
+
+      gzip > 0 and gzip >= weight(codings, "identity", 0)
+    end
+  end
+
+  fn weight(codings: [{String, Int}], name: String, otherwise: Int) :: Int do
+    case List.find(codings, fn one ->
+      let {found, _} = one
+
+      found == name
+    end) do
+      nil -> otherwise
+      {_, weight} -> weight
+    end
+  end
+
+  fn coding(written: String) :: {String, Int} do
+    case String.split_once(written, ";") do
+      nil -> {plain(written), 1000}
+      {name, options} -> {plain(name), thousandths(plain(options))}
+    end
+  end
+
+  fn plain(text: String) :: String, do: String.lower(String.trim(text))
+
+  fn thousandths(option: String) :: Int do
+    let digits = case String.split_once(option, "q=") do
+      {"", number} -> String.split(number, ".")
+      _ -> []
+    end
+
+    case digits do
+      ["1"] -> 1000
+      ["1", _] -> 1000
+      ["0", parts] when String.byte_size(parts) > 0 and String.byte_size(parts) <= 3 -> parsed(parts)
+      _ -> 0
+    end
+  end
+
+  fn parsed(parts: String) :: Int do
+    case String.to_int(String.slice(parts <> "00", 0, 3)) do
+      nil -> 0
+      number -> Int.max(0, number)
+    end
+  end
+end

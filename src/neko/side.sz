@@ -1,0 +1,153 @@
+from neko.routing import { Route }
+from neko.serving import { Endpoint, Proxy }
+from std.compile.annotations import { FnInfo }
+
+# An app beside another in the same program. Only values of `once: :app` are shared.
+mod Side do
+  pub struct
+    note: Neko.SideOptions,
+    routes: [Route]
+
+  pub struct Place do
+    name: String
+    address: String? = nil
+    port: Int
+    proxy: [String] = []
+    proxy_header: (:x_forwarded | :forwarded)? = nil
+  end
+
+  pub type Known = {String, Endpoint, Proxy?}
+
+  pub fn route(note: Neko.SideOptions, routes: [Route]) :: Route do
+    let info = %FnInfo{name: note.name, module: "", answer: "", params: []}
+    let route = Route.of(info, "GET", "", fn _ -> Response.raw(Response.of(:ok)) end)
+
+    %Route{route | side: [%Side{note: note, routes: routes}]}
+  end
+
+  pub fn parted(routes: [Route]) :: {[Route], [Route]} do
+    List.partition(routes, fn route -> List.length(route.side) == 0 end)
+  end
+
+  pub fn faults(sides: [Route]) :: [String] do
+    let names = List.map(sides, fn one -> one.info.name end)
+    let twice = List.uniq(List.filter(names, fn name -> List.count(names, fn other -> other == name end) > 1 end))
+    let placed = List.flat_map(sides, fn one ->
+      let inside = one.path != "" or List.length(one.middlewares) > 0 or one.headers != []
+      let nested = List.any?(one.side, fn side ->
+        let {_, more} = parted(side.routes)
+
+        List.length(more) > 0
+      end)
+
+      cond do
+        one.info.name == "" -> ["a @Neko.side needs a name, which Neko.beside says"]
+        inside or nested -> ["the side #{one.info.name} goes in beside: of @Neko.app, and not in a router or in a side"]
+        true -> []
+      end
+    end)
+
+    placed ++ List.map(twice, fn name -> "two sides have the name #{name}" end)
+  end
+
+  pub fn options(note: Neko.SideOptions, main: Neko.AppOptions) :: Neko.AppOptions do
+    %Neko.AppOptions{
+      title: note.title,
+      version: note.version,
+      folders: note.folders,
+      listed: note.listed,
+      headers: note.headers,
+      middleware: note.middleware,
+      limit: note.limit,
+      limit_by: note.limit_by,
+      docs: note.docs,
+      body_bytes: note.body_bytes,
+      run_ms: note.run_ms,
+      stop_ms: main.stop_ms,
+      upload_folder: note.upload_folder,
+      cors: note.cors,
+      cors_from: note.cors_from,
+      cors_credentials: note.cors_credentials,
+      cors_headers: note.cors_headers,
+      cors_exposes: note.cors_exposes,
+      compress: note.compress,
+      cookie_keys: note.cookie_keys,
+      etag: note.etag,
+      hsts_days: note.hsts_days,
+      on_exception: main.on_exception,
+      on_problem: main.on_problem
+    }
+  end
+
+  # They share the count of open request values, and close after the main app.
+  pub fn joined(app: App, sides: [{String, App}]) :: App do
+    let shared = List.map(sides, fn one ->
+      let {name, side} = one
+
+      {name, %App{side | holding: app.holding}}
+    end)
+
+    App.closing(%App{app | sides: shared}, fn -> closed(sides) end)
+  end
+
+  pub fn closed(sides: [{String, App}]) :: :ok do
+    List.each(sides, fn one ->
+      let {_, side} = one
+      let close = side.close
+
+      close(1)
+    end)
+  end
+
+  pub fn found(app: App, name: String) :: Result(App, String) do
+    let known = List.find(app.sides, fn one ->
+      let {own, _} = one
+
+      own == name
+    end)
+
+    case known do
+      {_, side} ->
+        {:ok, side}
+
+      nil ->
+        let names = List.map(app.sides, fn one ->
+          let {own, _} = one
+
+          own
+        end)
+        let there = if (names == []), do: "the app has none", else: "there is #{String.join(names, ", ")}"
+
+        {:error, "beside: no side has the name #{name}; #{there}"}
+    end
+  end
+
+  pub fn known(places: [Place]) :: Result([Known], String), do: known(places, [])
+
+  fn known(places: [Place], sink read: [Known]) :: Result([Known], String) do
+    case places do
+      [] ->
+        {:ok, List.reverse(read)}
+
+      [first | rest] ->
+        with {:ok, address} <- Endpoint.address(first.address),
+             {:ok, trusted} <- Proxy.of(first.proxy, first.proxy_header) do
+          known(rest, [{first.name, %Endpoint{address: address, port: first.port}, trusted} | read])
+        end
+    end
+  end
+
+  pub fn served(app: App, places: [Known]) :: Result([{App, Endpoint}], String), do: served(app, places, [])
+
+  fn served(app: App, places: [Known], sink made: [{App, Endpoint}]) :: Result([{App, Endpoint}], String) do
+    case places do
+      [] ->
+        {:ok, List.reverse(made)}
+
+      [{name, endpoint, trusted} | rest] ->
+        with {:ok, side} <- found(app, name) do
+          served(app, rest, [{%App{side | proxy: trusted, tracing: app.tracing}, endpoint} | made])
+        end
+    end
+  end
+end

@@ -1,0 +1,114 @@
+from std.os import { Processes, Task }
+from neko.parameters import { Precondition }
+from neko.routing import { Problem, Reason }
+from std.compile.annotations import { FnInfo }
+from neko import { App, Inside, Neko, Request, Response }
+
+mod Provider do
+  # `rest` is everything after the value. `close` is nil when nothing closes it.
+  pub fn uses(
+    request: Request,
+    info: FnInfo,
+    close: Held.Close(t)?,
+    make: (Request) -> Result(t, Response.Raw),
+    rest: (t) -> Response.Raw
+  ) :: Response.Raw do
+    let inside = Inside.of(request)
+    let name = "#{info.module}.#{info.name}"
+
+    # Stops here with a 412, but still closes the value.
+    let next = if (inside.stop == {:after, name}), do: fn _: t -> Precondition.response() end, else: rest
+
+    if (close == nil) do
+      passed(make(request), next)
+    else
+      let held = Held.hold(name, fn -> make(from_outside(request)) end, close, self(), inside.holding)
+
+      Inside.held(request, fn why -> Processes.post(held, {:cut, why}) end)
+      case Held.value(held, Problem.internal()) do
+        {:error, stopped} -> stopped
+        {:ok, value} -> answered(held, name, next(value))
+      end
+    end
+  end
+
+  fn passed(made: Result(t, Response.Raw), rest: (t) -> Response.Raw) :: Response.Raw do
+    case made do
+      {:ok, value} -> rest(value)
+      {:error, stopped} -> stopped
+    end
+  end
+
+  # The body arrives at the mailbox of who asks, and this process uses its own, so a third one asks.
+  fn from_outside(request: Request) :: Request do
+    let inside = Inside.of(request)
+
+    %Request{
+      request | inside: [
+        %Inside{inside | read_body: fn -> Task.await(Task.async(fn -> Inside.read(request) end), -1) end}
+      ]
+    }
+  end
+
+  # Closes before the answer goes out. If closing fails, such as a commit, a good answer becomes a 500.
+  fn answered(held: Pid(Held.Message(t, Response.Raw)), name: String, response: Response.Raw) :: Response.Raw do
+    case Held.close(held, how(response)) do
+      :ok ->
+        response
+
+      fault ->
+        Held.logged(name, fault)
+        if (response.status < 400), do: Problem.internal(), else: response
+    end
+  end
+
+  fn how(response: Response.Raw) :: Neko.Ending do
+    let reason = response.reason
+
+    if (reason == nil), do: {:answered, response.status}, else: {:refused, response.status, copy reason}
+  end
+
+  pub fn closing(close: ((t) -> :ok | {:error, e})?) :: Held.Close(t)? do
+    if (close == nil), do: nil, else: fn value, _ -> ended(close, value) end
+  end
+
+  pub fn ended(close: ((t) -> :ok | {:error, e})?, value: t) :: Held.Ended do
+    if (close == nil), do: :ok, else: told(close(value))
+  end
+
+  pub fn ending(ended: ((t, Neko.Ending) -> :ok | {:error, e})?) :: Held.Close(t)? do
+    if (ended == nil), do: nil, else: fn value, how -> told(ended(value, how)) end
+  end
+
+  fn told(how: :ok | {:error, e}) :: Held.Ended do
+    case how do
+      :ok -> :ok
+      {:error, why} -> {:error, Reason.told(why)}
+    end
+  end
+
+  pub fn kept(
+    close: (t) -> Held.Ended,
+    name: String,
+    make: () -> Result(t, String),
+    rest: (t) -> Result(App, [String])
+  ) :: Result(App, [String]) do
+    with {:ok, value} <- made(name, make()) do
+      case rest(value) do
+        {:ok, app} ->
+          {:ok, App.closing(app, fn -> Held.logged(name, close(value)) end)}
+
+        {:error, faults} ->
+          Held.logged(name, close(value))
+          {:error, faults}
+      end
+    end
+  end
+
+  fn made(name: String, value: Result(t, String)) :: Result(t, [String]) do
+    case value do
+      {:ok, found} -> {:ok, found}
+      {:error, why} -> {:error, ["#{name}: #{why}"]}
+    end
+  end
+end

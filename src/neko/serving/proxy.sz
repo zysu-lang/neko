@@ -1,0 +1,264 @@
+from std.net import { Ip }
+from neko import { Written }
+from std.net.http import { Http }
+
+# The client behind a proxy. Anybody can send these headers, so they count only when the connection comes from a known
+# proxy (RFC 7239, 8.1).
+mod Proxy do
+  pub type Written = :x_forwarded | :forwarded
+
+  pub type Network = {Ip.Address, Int}
+
+  pub struct
+    networks: [Network],
+    written: Written = :x_forwarded
+
+  pub struct Asker do
+    address: Ip.Address?
+    scheme: String
+    host: String
+  end
+
+  # One hop, as the proxy that received it wrote it. nil for what cannot be read.
+  struct Step do
+    address: Ip.Address? = nil
+    scheme: String? = nil
+    host: String? = nil
+  end
+
+  pub fn of(proxies: [String], written: Written?) :: Result(Proxy?, String) do
+    case {networks(proxies, []), written} do
+      {{:error, why}, _} ->
+        {:error, why}
+
+      {{:ok, []}, nil} ->
+        {:ok, nil}
+
+      {{:ok, []}, _} ->
+        {:error, "proxy_header: is for a proxy that is known; write its address in proxy:, such as [\"127.0.0.1\"]"}
+
+      {{:ok, found}, _} ->
+        {:ok, %Proxy{networks: found, written: if (written == nil), do: :x_forwarded, else: written}}
+    end
+  end
+
+  fn networks(proxies: [String], sink found: [Network]) :: Result([Network], String) do
+    case proxies do
+      [] ->
+        {:ok, List.reverse(found)}
+
+      [text | rest] ->
+        with {:ok, one} <- network(text) do
+          networks(rest, [one | found])
+        end
+    end
+  end
+
+  fn network(text: String) :: Result(Network, String) do
+    let {written, bits} = case String.split_once(text, "/") do
+      nil -> {text, nil}
+      pair -> pair
+    end
+    let address = Ip.parse(written)
+
+    if (address == nil) do
+      {
+        :error,
+        "proxy: \"#{text}\" is not an address, and a name is not looked up. Write one as \"127.0.0.1\", or a network as " <>
+          "\"10.0.0.0/8\""
+      }
+    else
+      let most = if (Ip.v4?(address)), do: 32, else: 128
+      let count = if (bits == nil), do: most, else: String.to_int(bits)
+
+      cond do
+        count == nil or count < 0 or count > most ->
+          {:error, "proxy: \"#{text}\" is not a network: after the / goes a number from 1 to #{most}"}
+
+        count == 0 ->
+          {:error, "proxy: \"#{text}\" is everybody, and then anybody writes who asks"}
+
+        true ->
+          {:ok, {Ip.unmapped(address), count}}
+      end
+    end
+  end
+
+  pub fn trusted?(proxy: Proxy, address: Ip.Address) :: Bool do
+    List.any?(proxy.networks, fn one ->
+      let {base, bits} = one
+
+      Ip.within?(address, base, bits)
+    end)
+  end
+
+  pub fn asker(proxy: Proxy, asker: Asker, headers: [{String, String}]) :: Asker do
+    let peer = asker.address
+
+    if (peer == nil or not trusted?(proxy, peer)) do
+      asker
+    else
+      let steps = if (proxy.written == :forwarded), do: forwarded(headers), else: x_forwarded(headers)
+
+      walked(proxy, asker, List.reverse(steps))
+    end
+  end
+
+  # Walks back from the nearest proxy while the hops are ours. It stops at what cannot be read, because a stranger
+  # may have written everything before it.
+  fn walked(proxy: Proxy, known: Asker, steps: [Step]) :: Asker do
+    case steps do
+      [] ->
+        known
+
+      [step | before] ->
+        let address = step.address
+
+        if (address == nil) do
+          known
+        else
+          let scheme = step.scheme
+          let host = step.host
+          let next = %Asker{
+            address: address,
+            scheme: if (scheme == nil), do: known.scheme, else: scheme,
+            host: if (host == nil), do: known.host, else: host
+          }
+
+          if (trusted?(proxy, address)), do: walked(proxy, next, before), else: next
+        end
+    end
+  end
+
+  # The three headers grow independently. Their words match only when the lists have the same length; otherwise only
+  # the last word, written by the nearest proxy, is used.
+  fn x_forwarded(headers: [{String, String}]) :: [Step] do
+    let addresses = words(headers, "x-forwarded-for")
+    let count = List.length(addresses)
+    let schemes = beside(words(headers, "x-forwarded-proto"), count)
+    let hosts = beside(words(headers, "x-forwarded-host"), count)
+
+    List.map(List.zip(addresses, List.zip(schemes, hosts)), fn one ->
+      let {who, {how, where}} = one
+
+      %Step{address: address(who), scheme: scheme(how), host: host(where)}
+    end)
+  end
+
+  fn beside(words: [String], count: Int) :: [String] do
+    if (List.length(words) == count) do
+      words
+    else
+      let last = List.last(words)
+
+      List.map(List.range(0, count), fn _ -> if (last == nil), do: "", else: last end)
+    end
+  end
+
+  fn words(headers: [{String, String}], name: String) :: [String] do
+    List.flat_map(Http.values_named(headers, name, []), fn list ->
+      List.map(String.split(list, ","), fn word -> String.trim(word) end)
+    end)
+  end
+
+  # Each header line by itself, so that an unclosed quote from a stranger does not swallow the rest.
+  fn forwarded(headers: [{String, String}]) :: [Step] do
+    List.flat_map(Http.values_named(headers, "forwarded", []), fn line ->
+      List.map(outside_quotes(line, ","), fn element -> step(outside_quotes(element, ";"), %Step{}) end)
+    end)
+  end
+
+  # A malformed or repeated pair discards its whole element (RFC 7239, 4).
+  fn step(pairs: [String], found: Step) :: Step do
+    case pairs do
+      [] ->
+        found
+
+      [pair | rest] ->
+        case String.split_once(String.trim(pair), "=") do
+          nil ->
+            if (String.trim(pair) == "" and rest == []), do: found, else: %Step{}
+
+          {name, written} ->
+            case unquoted(written) do
+              nil -> %Step{}
+              value -> named(String.lower(name), value, rest, found)
+            end
+        end
+    end
+  end
+
+  fn named(name: String, value: String, rest: [String], found: Step) :: Step do
+    case name do
+      "for" when found.address == nil -> step(rest, %Step{found | address: address(value)})
+      "for" -> %Step{}
+      "proto" -> step(rest, %Step{found | scheme: scheme(value)})
+      "host" -> step(rest, %Step{found | host: host(value)})
+      _ -> step(rest, found)
+    end
+  end
+
+  fn outside_quotes(text: String, sign: String) :: [String], do: pieces(text, String.byte_at(sign, 0), 0, 0, false, [])
+
+  fn pieces(text: String, sign: Int, start: Int, at: Int, quoted: Bool, sink found: [String]) :: [String] do
+    if (at >= String.byte_size(text)) do
+      List.reverse([String.slice(text, start, String.byte_size(text) - start) | found])
+    else
+      case String.byte_at(text, at) do
+        34 -> pieces(text, sign, start, at + 1, not quoted, found)
+
+        92 when quoted -> pieces(text, sign, start, at + 2, quoted, found)
+
+        byte when byte == sign and not quoted ->
+          pieces(text, sign, at + 1, at + 1, quoted, [String.slice(text, start, at - start) | found])
+
+        _ -> pieces(text, sign, start, at + 1, quoted, found)
+      end
+    end
+  end
+
+  # nil for a stray quote, and for a \, which no address, scheme or host has.
+  fn unquoted(text: String) :: String? do
+    let inside = case String.strip_prefix(text, "\"") do
+      nil -> text
+      rest -> String.strip_suffix(rest, "\"")
+    end
+
+    cond do
+      inside == nil -> nil
+      inside == "" or String.contains?(inside, "\"") or String.contains?(inside, "\\") -> nil
+      true -> inside
+    end
+  end
+
+  fn address(text: String) :: Ip.Address? do
+    let plain = case String.strip_prefix(text, "[") do
+      nil -> if (String.count(text, ":") == 1), do: before(text, ":"), else: text
+      rest -> if (String.contains?(rest, "]")), do: before(rest, "]"), else: ""
+    end
+    let found = Ip.parse(plain)
+
+    if (found == nil), do: nil, else: Ip.unmapped(found)
+  end
+
+  fn before(text: String, sign: String) :: String do
+    case String.split_once(text, sign) do
+      nil -> text
+      {first, _} -> first
+    end
+  end
+
+  fn scheme(text: String) :: String? do
+    let small = String.lower(text)
+
+    if (small == "https" or small == "http"), do: small, else: nil
+  end
+
+  fn host(text: String) :: String? do
+    let good = text != "" and List.all?(String.chars(String.lower(text)), fn one ->
+      String.contains?("abcdefghijklmnopqrstuvwxyz0123456789.-_:[]", one)
+    end)
+
+    if (good), do: text, else: nil
+  end
+end

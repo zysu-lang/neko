@@ -1,0 +1,15 @@
+from std.net.http import { Answer, Given, Kind }
+
+# A file of the program, sent in parts and with ranges. The path may come from a stranger: it never leaves the folder,
+# and a missing or hidden file is a 404.
+mod Download do
+  pub struct
+    folder: String,
+    path: String
+end
+
+impl Answer, for: Download do
+  fn kind(type self), do: %Kind{content: "*/*"}
+
+  fn given(value), do: %Given{body: {:file, value.folder, value.path}}
+end

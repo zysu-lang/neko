@@ -1,0 +1,14 @@
+from neko import { Neko }
+from std.compile.annotations import { Implied }
+
+# Lets a route leave out @Neko.path for the names in its path and in the prefix of its module. It runs at compile time
+# and refuses `:_id`. Other faults of a path are told when the app opens.
+mod SaidNames do
+  pub compile fn of(path: String, router: Neko.RouterOptions?) :: [Implied] do
+    let prefix = if (router == nil), do: "", else: router.prefix
+    let wrong = RoutePath.half_name(prefix <> path)
+
+    if (wrong != nil), do: raise(:wrong_path, wrong), else: :ok
+    List.map(RoutePath.said(prefix) ++ RoutePath.said(path), fn name -> %Implied{param: name, key: "path"} end)
+  end
+end

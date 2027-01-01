@@ -1,0 +1,9 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+
+# Every order with at least this many units.
+mod AllOrders do
+  @Zypg.query("select owner, item, count from orders where count >= :least order by id")
+  pub struct least: Int
+  derive Encode
+end

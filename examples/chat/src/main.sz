@@ -1,0 +1,35 @@
+from std.io import { File, IoError }
+from neko import { Neko, Response, Text }
+
+# A chat with rooms and photos in one page. Run `zysu run` in this folder, and open http://localhost:8080 in two
+# windows.
+@Neko.app(title: "Chat", version: "1.0", routers: [Main, Rooms, Photos])
+mod Main do
+  pub fn main(args: [String]) :: :ok do
+    case args do
+      ["port", text] -> on_port(String.to_int(text))
+      _ -> on_port(8080)
+    end
+  end
+
+  # zysu run -- port 8081
+  fn on_port(port: Int?) :: :ok do
+    if (port == nil), do: print("port needs a number"), else: Neko.run(Main, address: "127.0.0.1", port: port)
+  end
+
+  @Neko.on_error
+  pub fn status(reason: :not_found | :not_kept) :: Int do
+    case reason do
+      :not_found -> 404
+      :not_kept -> 500
+    end
+  end
+
+  @Neko.provides(once: :app)
+  pub fn page() :: Result(String, IoError), do: File.read("page.html")
+
+  @Neko.get("/")
+  pub fn home(@Neko.depends(Main.page) page: String) :: Response(Text) do
+    Response.of(%Text{text: page}, headers: [{"content-type", "text/html; charset=utf-8"}])
+  end
+end

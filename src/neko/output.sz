@@ -1,0 +1,50 @@
+# Where a @Neko.stream route writes. Each write gives the next Output, and the function returns the last one. Parts go
+# out at 16 KiB, at `flush` and at the end. A write waits while the client is slow.
+mod Output do
+  pub struct
+    give: (Binary, Bool) -> :ok,
+    waiting: [Binary] = [],
+    size: Int = 0
+
+  fn part_bytes() :: Int, do: 16384
+
+  pub fn write(out: Output, text: String) :: Output, do: write_bytes(out, Binary.from_string(text))
+
+  pub fn write_bytes(out: Output, bytes: Binary) :: Output do
+    let more = %Output{out | waiting: [bytes | out.waiting], size: out.size + Binary.size(bytes)}
+
+    if (more.size >= part_bytes()), do: given(more, false), else: more
+  end
+
+  # Sends what was written so far. If it is the first part, it also asks nginx not to buffer (X-Accel-Buffering).
+  pub fn flush(out: Output) :: Output, do: if (out.size == 0), do: out, else: given(out, true)
+
+  fn given(out: Output, awaited: Bool) :: Output do
+    let give = out.give
+
+    give(rest(out), awaited)
+    %Output{give: give}
+  end
+
+  pub fn rest(out: Output) :: Binary, do: joined(out.waiting, Binary.new(out.size), out.size)
+
+  fn joined(waiting: [Binary], sink whole: Binary, stop: Int) :: Binary do
+    case waiting do
+      [] ->
+        whole
+
+      [last | others] ->
+        let start = stop - Binary.size(last)
+
+        joined(others, Binary.put_from(whole, start, source: last), start)
+    end
+  end
+end
+
+protocol Written do
+  fn over(type self, give: (Binary, Bool) -> :ok) :: self
+end
+
+impl Written, for: Output do
+  pub fn over(type self, give), do: %Output{give: give}
+end

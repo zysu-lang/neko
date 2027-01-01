@@ -1,0 +1,66 @@
+from neko import { Response }
+from std.text import { Base64 }
+from std.crypto import { Sha256 }
+from neko.files import { Version }
+from neko.routing import { Route }
+
+# The ETag of `etag: true` (RFC 9110, 8.8.3) and its 304. It is a digest of the body, so it is strong.
+mod EntityTag do
+  # Hashing a larger body costs more than it saves.
+  fn most_bytes() :: Int, do: 1048576
+
+  fn unmade() :: String, do: "\"\""
+
+  pub fn asked(routes: [Route], all: Bool) :: [Route] do
+    List.map(routes, fn route ->
+      let wanted = if (route.etag == nil), do: all, else: route.etag
+
+      if (wanted and route.method == "GET" and route.kind == :whole), do: marking(route), else: route
+    end)
+  end
+
+  fn marking(route: Route) :: Route do
+    let run = route.run
+
+    %Route{route | run: fn request -> marked(run(request)) end, etag: true}
+  end
+
+  fn marked(sink response: Response.Raw) :: Response.Raw do
+    let whole = response.status == 200 and not response.goes_on and response.file == nil and
+      not Response.has_header?(response, "etag")
+
+    if (whole), do: Response.with_header(response, "etag", unmade()), else: response
+  end
+
+  pub fn made(sink response: Response.Raw, headers: [{String, String}]) :: Response.Raw do
+    let {mine, others} = List.partition(response.headers, fn one -> one == {"etag", unmade()} end)
+
+    if (mine == []) do
+      response
+    else
+      if (response.status != 200 or Binary.size(response.body) > most_bytes()) do
+        %Response.Raw{response | headers: others}
+      else
+        let digest = Binary.slice(Sha256.digest(response.body), 0, 16)
+        let tag = "\"#{Base64.encode_url(digest)}\""
+
+        answered(%Response.Raw{response | headers: others ++ [{"etag", tag}]}, Version.has?(headers, tag))
+      end
+    end
+  end
+
+  # A 304 has the headers of the 200, except the ones about the body (15.4.5).
+  fn answered(sink response: Response.Raw, known: Bool) :: Response.Raw do
+    if (known) do
+      let kept = List.filter(response.headers, fn header ->
+        let {name, _} = header
+
+        not List.member?(["content-type", "content-length", "content-encoding"], String.lower(name))
+      end)
+
+      %Response.Raw{response | status: 304, headers: kept, body: Binary.new(0)}
+    else
+      response
+    end
+  end
+end

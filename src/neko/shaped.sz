@@ -1,0 +1,68 @@
+from neko.serving import { Log }
+from neko.schemas import { Shape }
+from neko.routing import { Problem, Reason, Replied }
+
+# The body that @Neko.on_problem gives, and its type for the documents.
+mod Shaped do
+  pub struct
+    raw: Response.Raw,
+    shape: () -> Shape
+
+  pub type Own = (Problem) -> Shaped
+
+  fn own_ms() :: Int, do: 2000
+
+  pub fn of(given: t) :: Shaped when t: Replied do
+    %Shaped{raw: Replied.raw(given, 0), shape: fn -> Replied.shape(t) end}
+  end
+
+  pub fn asked(own: Own, problem: Problem) :: Shaped? do
+    case own(problem) with_timeout own_ms() do
+      given -> given
+      exception _ -> nil
+    end
+  end
+
+  pub fn on_route(own: Own?, path: String) :: Own? do
+    if (own == nil), do: nil, else: fn problem -> own(%Problem{problem | route: path}) end
+  end
+
+  pub fn answer(own: Own?, sink response: Response.Raw) :: Response.Raw do
+    case response.problem do
+      [problem | _] when own != nil ->
+        case asked(own, problem) do
+          nil -> %Response.Raw{response | problem: []}
+          shaped -> joined(response, shaped.raw)
+        end
+
+      _ -> response
+    end
+  end
+
+  # Keeps the headers that HTTP requires: allow, retry-after, www-authenticate.
+  fn joined(sink response: Response.Raw, own: Response.Raw) :: Response.Raw do
+    let found = Headers.absent(response.headers, [{"content-type", ""} | own.headers])
+
+    %Response.Raw{
+      response | status: status(own.status, response.status),
+      headers: found ++ own.headers,
+      body: own.body,
+      unsigned: response.unsigned ++ own.unsigned,
+      problem: []
+    }
+  end
+
+  pub fn status(own: Int, found: Int) :: Int do
+    cond do
+      own == 0 ->
+        found
+
+      Reason.error?(own) ->
+        own
+
+      true ->
+        Log.error("the status #{own} of @Neko.on_problem is not from 400 to 599, so the answer has #{found}")
+        found
+    end
+  end
+end

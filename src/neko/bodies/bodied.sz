@@ -1,0 +1,22 @@
+from neko.parameters import { Reader }
+from std.codec import { Decode, Encode }
+from std.compile.annotations import { ParamInfo }
+from neko import { Media, Neko, Request, Response }
+
+protocol Bodied do
+  fn read(type self, request: Request, info: ParamInfo, note: Neko.Body) :: Result(self?, Response.Raw)
+
+  fn raw?(type self) :: Bool
+end
+
+impl Bodied, for: t when t: Decode, t: Encode do
+  fn read(type self, request, info, note), do: Reader.typed_body(request, info, note, t)
+
+  fn raw?(type self), do: false
+end
+
+impl Bodied, for: Media do
+  fn read(type self, request, info, _note), do: Reader.raw_body(request, info)
+
+  fn raw?(type self), do: true
+end

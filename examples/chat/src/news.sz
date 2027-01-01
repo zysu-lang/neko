@@ -1,0 +1,8 @@
+from std.codec import { Encode }
+
+mod News do
+  pub type News =
+    # The names of who is there now.
+    | {:here, [String]} | {:said, Said} | {:photo, Photo}
+  derive Encode
+end

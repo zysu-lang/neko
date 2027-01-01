@@ -1,0 +1,9 @@
+[project]
+name = "neko"
+version = "0.4.2"
+description = "a declarative web framework"
+license = "Apache-2.0"
+repository = "https://github.com/zysu-lang/neko"
+
+[dependencies]
+otel = "0.3.0"

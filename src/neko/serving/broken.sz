@@ -1,0 +1,34 @@
+from neko import { Response }
+from std.os import { Raised }
+from neko.routing import { Problem }
+from std.os.Processes import { ExitReason }
+
+mod Broken do
+  fn own_ms() :: Int, do: 2000
+
+  pub fn answer(limits: Limits, why: ExitReason, words: {String, String}) :: Response.Raw do
+    let {name, detail} = words
+    let reason = Raised.of(why, name)
+    let own = limits.on_exception
+
+    cond do
+      reason == nil -> Problem.internal()
+
+      own == nil -> usual(reason)
+
+      true ->
+        case own(reason, detail) with_timeout own_ms() do
+          nil -> usual(reason)
+          given -> given
+          exception _ -> usual(reason)
+        end
+    end
+  end
+
+  fn usual(reason: Raised.Reason) :: Response.Raw do
+    case reason do
+      :timeout -> Problem.response(503, "timeout")
+      _ -> Problem.internal()
+    end
+  end
+end

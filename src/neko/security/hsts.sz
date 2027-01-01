@@ -1,0 +1,43 @@
+from std.net import { Ip }
+from neko import { Request, Response }
+
+# Strict-Transport-Security (RFC 6797). It cannot be undone from the server side alone, so the program must ask for
+# it.
+mod Hsts do
+  # 0 tells browsers to forget it (6.1.1).
+  pub fn fault(days: Int?) :: [String] do
+    if (days != nil and (days < 0 or days > 3650)) do
+      ["@Neko.app: hsts_days: #{days} is not from 0 to 3650"]
+    else
+      []
+    end
+  end
+
+  # nil over HTTP (7.2), and for localhost, where it would affect every other local program.
+  pub fn wanted(days: Int?, request: Request) :: Int? do
+    if (days != nil and request.scheme == "https" and named?(request.host)), do: days, else: nil
+  end
+
+  pub fn told(days: Int, sink response: Response.Raw) :: Response.Raw do
+    if (Response.has_header?(response, "strict-transport-security")) do
+      response
+    else
+      Response.with_header(response, "strict-transport-security", "max-age=#{days * 86400}")
+    end
+  end
+
+  # It does not apply to an IP address (8.1.1).
+  fn named?(host: String) :: Bool do
+    let name = String.lower(bare(host))
+
+    name != "" and name != "localhost" and not String.ends_with?(name, ".localhost") and
+      not String.starts_with?(name, "[") and Ip.parse(name) == nil
+  end
+
+  fn bare(host: String) :: String do
+    case String.split_once(host, ":") do
+      {name, _} when not String.starts_with?(host, "[") -> name
+      _ -> host
+    end
+  end
+end

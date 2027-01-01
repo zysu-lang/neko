@@ -1,0 +1,55 @@
+from neko.parameters import { Seen }
+from neko.schemas import { Book, Default, Node, Schema }
+
+mod FormDocument do
+  pub fn body(book: Book, seen: [Seen]) :: Node do
+    let fields = List.filter(seen, fn one -> one.place == "form" or one.place == "file" end)
+    let required = List.map(List.filter(fields, fn one -> one.required end), fn one -> one.name end)
+    let schema = Schema.record(List.map(fields, fn one -> {one.name, field(book, one)} end), required)
+    let types = List.flat_map(fields, fn one -> types(one) end)
+    let encoding = if (types == []), do: [], else: [{"encoding", Schema.object(types)}]
+    let parts = {"multipart/form-data", Schema.object([{"schema", schema} | encoding])}
+
+    let plain = if (List.any?(fields, fn one -> one.file != nil end)) do
+      []
+    else
+      [{"application/x-www-form-urlencoded", Schema.object([{"schema", schema}])}]
+    end
+
+    Schema.object([{"required", {:bool, true}}, {"content", Schema.object([parts | plain])}])
+  end
+
+  fn field(book: Book, one: Seen) :: Node do
+    case one.file do
+      nil ->
+        let default = Default.node(book, one.default, one.shape.name)
+        let known = if (default == nil), do: [], else: [{"default", default}]
+
+        Schema.extended(Book.text_schema(book, one.shape), known ++ Schema.described(one.doc))
+
+      rule ->
+        let limit = "At most #{rule.max_bytes} bytes."
+        let about = Schema.described(if (one.doc == ""), do: limit, else: "#{one.doc}\n#{limit}")
+        let octets = Schema.object([{"type", Schema.text("string")}, {"format", Schema.text("binary")}])
+
+        if (rule.many) do
+          Schema.extended(Schema.list(octets), [{"maxItems", {:int, rule.max_files}} | about])
+        else
+          Schema.extended(octets, about)
+        end
+    end
+  end
+
+  fn types(one: Seen) :: [{String, Node}] do
+    let given = case one.file do
+      nil -> []
+      rule -> rule.types
+    end
+
+    if (given == []) do
+      []
+    else
+      [{one.name, Schema.object([{"contentType", Schema.text(String.join(given, ", "))}])}]
+    end
+  end
+end

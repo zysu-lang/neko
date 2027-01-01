@@ -1,0 +1,10 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+
+mod AddUser do
+  @Zypg.query("insert into users (name, age) values (:name, :age) returning id, name")
+  pub struct
+    name: String,
+    age: Int
+  derive Encode
+end

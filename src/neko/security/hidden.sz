@@ -1,0 +1,124 @@
+from std.text import { Json }
+from std.codec import { DecodeError }
+from neko.schemas import { Book, Shape }
+from std.compile.annotations import { TypeName }
+
+# `hidden` fields may be in a request, and never in an answer.
+mod Hidden do
+  # The hidden fields that `derive Encode` would write, at any depth. A type with its own Encode decides for itself.
+  pub fn written(shape: Shape) :: [String] do
+    let parts = Map.from_pairs(List.map(shape.parts, fn part -> {Shape.full(part), part} end))
+    let {found, _} = inside(parts, [shape.name], [], [])
+
+    found
+  end
+
+  fn inside(
+    parts: %{String => Book.Part},
+    names: [TypeName],
+    seen: [String],
+    found: [String]
+  ) :: {[String], [String]} do
+    case names do
+      [] ->
+        {found, seen}
+
+      [{:named, full} | rest] ->
+        let part = Map.get(parts, full)
+
+        if (part == nil or List.member?(seen, full)) do
+          inside(parts, rest, seen, found)
+        else
+          let {more, own} = of_part(part)
+
+          inside(parts, more ++ rest, [full | seen], found ++ own)
+        end
+
+      [first | rest] ->
+        inside(parts, within(first) ++ rest, seen, found)
+    end
+  end
+
+  fn within(name: TypeName) :: [TypeName] do
+    case name do
+      {:optional, inner} -> [inner]
+      {:list, inner} -> [inner]
+      {:map, inner} -> [inner]
+      {:tuple, items} -> items
+      {:choice, tags} -> List.flat_map(tags, fn tag -> held(tag) end)
+      _ -> []
+    end
+  end
+
+  fn held(tag: {String, [TypeName]}) :: [TypeName] do
+    let {_, names} = tag
+
+    names
+  end
+
+  fn of_part(part: Book.Part) :: {[TypeName], [String]} do
+    let {wire, _} = part
+    let info = Shape.info(wire)
+
+    case wire do
+      _ when not List.member?(info.derives, "Encode") ->
+        {[], []}
+
+      {:struct, _, _, _, fields} ->
+        let shown = List.filter(fields, fn field ->
+          let {:field, _, note} = field
+
+          not note.skip
+        end)
+
+        {
+          List.map(shown, fn field ->
+            let {:field, about, _} = field
+
+            about.holds
+          end),
+          List.flat_map(shown, fn field ->
+            let {:field, about, _} = field
+
+            if (about.hidden), do: ["#{about.name} of #{info.name}"], else: []
+          end)
+        }
+
+      {:union, _, _, _, variants} ->
+        {
+          List.flat_map(variants, fn variant ->
+            let {:variant, about, _, _} = variant
+
+            about.holds
+          end),
+          []
+        }
+    end
+  end
+
+  # The message without values that the client wrote in hidden fields.
+  pub fn message(error: DecodeError, shape: Shape) :: String do
+    let names = List.flat_map(shape.parts, fn part -> keys(part) end)
+    let touched = List.any?(error.path, fn step ->
+      case step do
+        {:field, key} -> List.member?(names, key)
+        _ -> false
+      end
+    end)
+
+    if (touched), do: "does not fit", else: DecodeError.message(error)
+  end
+
+  fn keys(part: Book.Part) :: [String] do
+    case part do
+      {{:struct, _, _, record, fields}, _} ->
+        List.flat_map(fields, fn field ->
+          let {:field, about, note} = field
+
+          if (about.hidden), do: [Json.wire_name(record, about, note)], else: []
+        end)
+
+      _ -> []
+    end
+  end
+end

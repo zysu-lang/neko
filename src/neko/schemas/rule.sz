@@ -1,0 +1,93 @@
+from neko import { Neko }
+from std.compile.annotations.TypeShape import { FieldShape }
+from std.compile.annotations import { CompileError, FieldInfo }
+
+mod Rule do
+  pub fn none() :: Neko.FieldRule, do: %Neko.FieldRule{}
+
+  pub compile fn errors(shape: FieldShape(Neko.FieldRule)) :: [CompileError] do
+    let {:field, field, rule} = shape
+    let numeric = rule.min != nil or rule.max != nil
+    let textual = rule.min_length != nil or rule.max_length != nil or rule.one_of != []
+
+    cond do
+      numeric and not of?(field, "Int") ->
+        error(field, "min and max are for an Int, and #{field.name} is #{field.type_text}")
+
+      textual and not of?(field, "String") ->
+        error(field, "min_length, max_length and one_of are for a String, and #{field.name} is #{field.type_text}")
+
+      crossed?(rule.min, rule.max) -> error(field, "min of #{field.name} is above its max")
+
+      crossed?(rule.min_length, rule.max_length) -> error(field, "min_length of #{field.name} is above its max_length")
+
+      true -> []
+    end
+  end
+
+  compile fn error(field: FieldInfo, message: String) :: [CompileError], do: [CompileError.at(field.at, message)]
+
+  compile fn of?(field: FieldInfo, name: String) :: Bool do
+    field.holds == {:simple, name} or field.holds == {:optional, {:simple, name}}
+  end
+
+  compile fn crossed?(low: Int?, high: Int?) :: Bool do
+    case low do
+      nil -> false
+      least -> under?(high, least)
+    end
+  end
+
+  compile fn under?(high: Int?, least: Int) :: Bool do
+    case high do
+      nil -> false
+      most -> most < least
+    end
+  end
+
+  # Must refuse the same values as the two functions below.
+  pub fn schema(rule: Neko.FieldRule) :: [{String, Node}] do
+    limit("minimum", rule.min) ++ limit("maximum", rule.max) ++ limit("minLength", rule.min_length) ++
+      limit("maxLength", rule.max_length) ++ if (rule.one_of == []), do: [], else: [{"enum", Schema.texts(rule.one_of)}]
+  end
+
+  fn limit(name: String, value: Int?) :: [{String, Node}] do
+    case value do
+      nil -> []
+      written -> [{name, {:int, written}}]
+    end
+  end
+
+  pub fn number_fault(rule: Neko.FieldRule, value: Int) :: String? do
+    cond do
+      below?(value, rule.min) -> "must be at least #{rule.min}"
+      above?(value, rule.max) -> "must be at most #{rule.max}"
+      true -> nil
+    end
+  end
+
+  pub fn text_fault(rule: Neko.FieldRule, value: String) :: String? do
+    cond do
+      below?(String.length(value), rule.min_length) -> "must have at least #{characters(rule.min_length)}"
+      above?(String.length(value), rule.max_length) -> "must have at most #{characters(rule.max_length)}"
+      rule.one_of != [] and not List.member?(rule.one_of, value) -> "must be one of #{String.join(rule.one_of, ", ")}"
+      true -> nil
+    end
+  end
+
+  fn characters(count: Int?) :: String, do: if (count == 1), do: "1 character", else: "#{count} characters"
+
+  fn below?(value: Int, least: Int?) :: Bool do
+    case least do
+      nil -> false
+      limit -> value < limit
+    end
+  end
+
+  fn above?(value: Int, most: Int?) :: Bool do
+    case most do
+      nil -> false
+      limit -> value > limit
+    end
+  end
+end

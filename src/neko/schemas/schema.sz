@@ -1,0 +1,98 @@
+mod Schema do
+  pub fn object(pairs: [{String, Node}]) :: Node, do: {:object, pairs}
+
+  pub fn text(value: String) :: Node, do: {:text, value}
+
+  pub fn texts(values: [String]) :: Node, do: {:array, List.map(values, fn value -> text(value) end)}
+
+  pub fn typed(name: String) :: Node, do: object([{"type", text(name)}])
+
+  pub fn reference(name: String) :: Node, do: object([{"$ref", text("#/components/schemas/" <> name)}])
+
+  # OpenAPI 3.1 allows keys beside a reference.
+  pub fn extended(schema: Node, pairs: [{String, Node}]) :: Node, do: Node.extended(schema, pairs)
+
+  pub fn described(doc: String) :: [{String, Node}], do: if (doc == ""), do: [], else: [{"description", text(doc)}]
+
+  pub fn or_null(schema: Node) :: Node, do: object([{"anyOf", {:array, [schema, typed("null")]}}])
+
+  pub fn list(item: Node) :: Node, do: object([{"type", text("array")}, {"items", item}])
+
+  pub fn map(item: Node) :: Node, do: object([{"type", text("object")}, {"additionalProperties", item}])
+
+  pub fn tuple(items: [Node]) :: Node do
+    let size = {:int, List.length(items)}
+
+    object([{"type", text("array")}, {"prefixItems", {:array, items}}, {"minItems", size}, {"maxItems", size}])
+  end
+
+  pub fn words(names: [String]) :: Node, do: object([{"type", text("string")}, {"enum", texts(names)}])
+
+  pub fn constant(name: String) :: Node, do: object([{"type", text("string")}, {"const", text(name)}])
+
+  pub fn record(fields: [{String, Node}], required: [String]) :: Node do
+    let needed = if (required == []), do: [], else: [{"required", texts(required)}]
+
+    object([{"type", text("object")}, {"properties", object(fields)}] ++ needed)
+  end
+
+  pub fn names(schema: Node) :: [String] do
+    case schema do
+      {:object, fields} -> List.uniq(List.flat_map(fields, fn field -> named(field) end))
+      {:array, items} -> List.uniq(List.flat_map(items, fn item -> names(item) end))
+      _ -> []
+    end
+  end
+
+  fn named(field: {String, Node}) :: [String] do
+    case field do
+      {"$ref", {:text, path}} -> List.take(List.reverse(String.split(path, "/")), 1)
+      {"examples", _} -> []
+      {_, inside} -> names(inside)
+    end
+  end
+
+  pub fn simple(name: String) :: Node do
+    case name do
+      "Int" -> number("integer", "int64")
+      "Int64" -> number("integer", "int64")
+      "Int32" -> between(-2147483648, 2147483647)
+      "Int16" -> between(-32768, 32767)
+      "Int8" -> between(-128, 127)
+      "UInt64" -> object([{"type", text("integer")}, {"minimum", {:int, 0}}])
+      "UInt32" -> between(0, 4294967295)
+      "UInt16" -> between(0, 65535)
+      "UInt8" -> between(0, 255)
+      "Float" -> number("number", "double")
+      "Bool" -> typed("boolean")
+      "String" -> typed("string")
+      "Binary" -> object([{"type", text("string")}, {"contentEncoding", text("base64")}, {"pattern", text(base64())}])
+      _ -> object([])
+    end
+  end
+
+  # Types of std written as a text, or nil. Formats come from the OpenAPI registry: `time-local` and
+  # `date-time-local` have no zone. A decimal is a text, because most readers turn JSON numbers into floats.
+  pub fn scalar(full: String) :: Node? do
+    let format = case full do
+      "std.time.Date" -> "date"
+      "std.time.Time" -> "time-local"
+      "std.time.Timestamp" -> "date-time-local"
+      "std.time.Timestamptz" -> "date-time"
+      "std.text.Uuid" -> "uuid"
+      "std.numbers.Decimal" -> "decimal"
+      _ -> nil
+    end
+
+    if (format == nil), do: nil, else: object([{"type", text("string")}, {"format", text(format)}])
+  end
+
+  # Validators ignore contentEncoding, so a pattern checks Base64.
+  fn base64() :: String, do: "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+
+  fn number(kind: String, format: String) :: Node, do: object([{"type", text(kind)}, {"format", text(format)}])
+
+  fn between(least: Int, most: Int) :: Node do
+    object([{"type", text("integer")}, {"minimum", {:int, least}}, {"maximum", {:int, most}}])
+  end
+end

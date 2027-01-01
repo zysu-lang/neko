@@ -1,0 +1,11 @@
+from std.codec import { Decode, Encode }
+
+# An order that was accepted.
+mod Order do
+  pub struct
+    # The number of the user who made it.
+    owner: Int,
+    item: String,
+    count: Int
+  derive Encode, Decode
+end

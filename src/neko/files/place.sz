@@ -1,0 +1,30 @@
+from std.os import { Process }
+
+# Path arithmetic only: nothing here touches the disk.
+mod Place do
+  pub fn whole(path: String) :: String do
+    let written = if (String.starts_with?(path, "/")), do: path, else: Process.cwd() <> "/" <> path
+
+    "/" <> String.join(List.reverse(List.reduce(String.split(written, "/"), [], &stepped/2)), "/")
+  end
+
+  fn stepped(piece: String, done: [String]) :: [String] do
+    case piece do
+      "" -> done
+      "." -> done
+      ".." -> List.drop(done, 1)
+      name -> [name | done]
+    end
+  end
+
+  pub fn inside?(folder: String, path: String) :: Bool do
+    folder == "/" or path == folder or String.starts_with?(path, folder <> "/")
+  end
+
+  pub fn name(path: String) :: String do
+    case List.last(String.split(path, "/")) do
+      nil -> ""
+      name -> name
+    end
+  end
+end

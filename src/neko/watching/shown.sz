@@ -1,0 +1,291 @@
+from neko import { Neko }
+from otel import { Guard }
+from std.text import { Json }
+from neko.schemas import { Book, Schema, Shape }
+from std.compile.annotations import { FieldInfo, TypeName }
+
+# A body as the log may show it. It is rebuilt from the type of the route, not filtered: a value appears only if it is
+# in a known field, has the right kind and may be shown.
+mod Shown do
+  pub struct
+    parts: %{String => Book.Part},
+    sights: Naming.Sights,
+    hidden key: String,
+    way: String,
+    # `strict` hides unmarked texts. `texts` allows them in the current field.
+    strict: Bool = false,
+    texts: Bool = true
+
+  fn most() :: Int, do: 50
+
+  fn name_bytes() :: Int, do: 64
+
+  pub fn whole(s: Shown, name: TypeName, found: Json.Value) :: Json.Value? do
+    if (marked?(name)), do: value(s, name, found), else: nil
+  end
+
+  fn marked?(name: TypeName) :: Bool do
+    case name do
+      {:optional, inner} -> marked?(inner)
+      {:list, inner} -> marked?(inner)
+      {:map, inner} -> marked?(inner)
+      {:named, full} -> Schema.scalar(full) == nil
+      {:choice, _} -> true
+      _ -> false
+    end
+  end
+
+  fn value(s: Shown, name: TypeName, found: Json.Value) :: Json.Value do
+    case {name, found} do
+      {_, :null} -> :null
+      {{:optional, inner}, _} -> value(s, inner, found)
+      {{:list, inner}, {:array, items}} -> listed(items, fn one -> value(s, inner, one) end)
+      {{:map, inner}, {:object, fields}} -> keyed(s, inner, fields)
+      {{:tuple, names}, {:array, items}} -> tuple(s, names, items)
+      {{:choice, tags}, _} -> choice(s, tags, found)
+      {{:simple, "String"}, {:text, _}} when not s.texts -> text("#text")
+      {{:simple, simple}, _} -> plain(simple, found)
+      {{:named, full}, _} -> named(s, full, found)
+      _ -> text("#hidden")
+    end
+  end
+
+  fn text(written: String) :: Json.Value, do: {:text, written}
+
+  fn plain(name: String, found: Json.Value) :: Json.Value do
+    case {name, found} do
+      {"Binary", {:text, octets}} -> text("#octets #{String.byte_size(octets) * 3 / 4}")
+      {"String", {:text, _}} -> found
+      {"Bool", {:bool, _}} -> found
+      {"String", _} -> text("#hidden")
+      {"Bool", _} -> text("#hidden")
+      {"Binary", _} -> text("#hidden")
+      {_, {:int, _}} -> found
+      {_, {:number, _}} -> found
+      _ -> text("#hidden")
+    end
+  end
+
+  fn listed(items: [Json.Value], one: (Json.Value) -> Json.Value) :: Json.Value do
+    let count = List.length(items)
+    let first = List.map(List.take(items, most()), fn item -> one(item) end)
+
+    {:array, if (count > most()), do: first ++ [text("#more #{count - most()}")], else: first}
+  end
+
+  # The client chooses the keys of a map, so they are not shown.
+  fn keyed(s: Shown, inner: TypeName, fields: %{String => Json.Value}) :: Json.Value do
+    let all = listed(Map.values(fields), fn one -> value(s, inner, one) end)
+
+    {:object, Map.from_pairs([{"#values", all}])}
+  end
+
+  fn tuple(s: Shown, names: [TypeName], items: [Json.Value]) :: Json.Value do
+    if (List.length(names) != List.length(items)) do
+      text("#hidden")
+    else
+      {:array, List.map(List.zip(names, items), fn pair ->
+        let {name, item} = pair
+
+        value(s, name, item)
+      end)}
+    end
+  end
+
+  fn choice(s: Shown, tags: [{String, [TypeName]}], found: Json.Value) :: Json.Value do
+    let asked = tagged(found, "type")
+    let known = List.find(tags, fn one ->
+      let {name, _} = one
+
+      name == asked
+    end)
+
+    case known do
+      {name, holds} -> alternative(s, "type", name, holds, derived_alone?(s, holds), found)
+      nil -> text("#hidden")
+    end
+  end
+
+  fn tagged(found: Json.Value, key: String) :: String do
+    case found do
+      {:text, name} -> name
+
+      {:object, fields} ->
+        case Map.get(fields, key) do
+          {:text, name} -> name
+          _ -> ""
+        end
+
+      _ -> ""
+    end
+  end
+
+  # The value of an alternative has no field to mark, so the name of the alternative decides. `merged` is a record
+  # with its fields beside the name. Nothing of a custom codec is shown.
+  fn alternative(
+    s: Shown,
+    key: String,
+    name: String,
+    holds: [TypeName],
+    merged: Bool,
+    found: Json.Value
+  ) :: Json.Value do
+    case {found, holds} do
+      {{:text, _}, _} ->
+        text(name)
+
+      {{:object, fields}, [{:named, full}]} when merged ->
+        case record(s, full, Map.delete(fields, key)) do
+          {:object, shown} -> {:object, Map.put(shown, key, text(name))}
+          other -> other
+        end
+
+      {{:object, fields}, [only]} ->
+        let inside = Map.get(fields, "value")
+        let shown = if (inside == nil), do: text("#hidden"), else: of_class(s, Naming.guessed(name), only, inside)
+
+        {:object, Map.from_pairs([{key, text(name)}, {"value", shown}])}
+
+      {{:object, fields}, [_, _ | _]} ->
+        let shown: Json.Value = case Map.get(fields, "values") do
+          {:array, items} when Naming.guessed(name) == :shown -> tuple(s, holds, items)
+          _ -> text("#hidden")
+        end
+
+        {:object, Map.from_pairs([{key, text(name)}, {"values", shown}])}
+
+      _ -> {:object, Map.from_pairs([{key, text(name)}])}
+    end
+  end
+
+  fn derived_alone?(s: Shown, holds: [TypeName]) :: Bool do
+    let part = case holds do
+      [{:named, full}] -> Map.get(s.parts, full)
+      _ -> nil
+    end
+
+    case part do
+      {{:struct, info, _, _, _}, _} -> List.member?(info.derives, s.way)
+      _ -> false
+    end
+  end
+
+  fn named(s: Shown, full: String, found: Json.Value) :: Json.Value do
+    # A date and similar types of std are plain texts here.
+    let part = if (Schema.scalar(full) == nil), do: Map.get(s.parts, full), else: nil
+
+    case {part, found} do
+      {nil, {:text, _}} when Schema.scalar(full) != nil ->
+        found
+
+      {nil, {:number, _}} when Schema.scalar(full) != nil ->
+        found
+
+      {nil, {:int, _}} when Schema.scalar(full) != nil ->
+        found
+
+      {nil, _} ->
+        text("#hidden")
+
+      # It has its own codec, so nobody knows what is where.
+      {own, _} when own != nil and not derived?(s, own) ->
+        text("#hidden")
+
+      {{{:struct, _, _, _, _}, _}, {:object, fields}} ->
+        record(s, full, fields)
+
+      {{{:union, _, _, note, variants}, _}, _} ->
+        let key = Json.tag_name(note)
+        let asked = tagged(found, key)
+        let known = List.find(variants, fn one -> Book.wire_name(note, one) == asked end)
+
+        case known do
+          {:variant, info, _, _} ->
+            alternative(s, key, copy asked, info.holds, derived_alone?(s, info.holds), found)
+
+          nil -> text("#hidden")
+        end
+
+      _ -> text("#hidden")
+    end
+  end
+
+  fn derived?(s: Shown, part: Book.Part) :: Bool do
+    let {wire, _} = part
+
+    List.member?(Shape.info(wire).derives, s.way)
+  end
+
+  fn record(s: Shown, full: String, fields: %{String => Json.Value}) :: Json.Value do
+    case Map.get(s.parts, full) do
+      {{:struct, _, _, note, known}, {:struct, _, _, _, ruled}} ->
+        let both = List.zip(known, ruled)
+        let all = List.flat_map(Map.pairs(fields), fn pair ->
+          let {key, found} = pair
+          let of_type = List.find(both, fn one ->
+            let {{:field, info, own}, _} = one
+
+            not own.skip and Json.wire_name(note, info, own) == key
+          end)
+
+          case of_type do
+            {{:field, info, _}, {:field, _, rule}} -> [{copy key, field(s, full, info, rule, key, found)}]
+
+            # The client chose this name, and may have put a secret in it.
+            nil -> if (s.strict), do: [], else: [{cut(key), text("#unknown")}]
+          end
+        end)
+        let lost = if (s.strict), do: Map.size(fields) - List.length(all), else: 0
+
+        {:object, Map.from_pairs(if (lost > 0), do: [{"#unknown", {:int, lost}} | all], else: all)}
+
+      _ -> text("#hidden")
+    end
+  end
+
+  fn cut(name: String) :: String do
+    if (String.byte_size(name) <= name_bytes()), do: copy name, else: "#name of #{String.byte_size(name)} octets"
+  end
+
+  fn field(
+    s: Shown,
+    full: String,
+    info: FieldInfo,
+    rule: Neko.FieldRule,
+    name: String,
+    found: Json.Value
+  ) :: Json.Value do
+    let mark = Naming.said(s.sights, full, info)
+    let said = mark == :shown or not s.strict
+    let one_of = case found do
+      {:text, written} -> List.member?(rule.one_of, written)
+      _ -> false
+    end
+
+    of_class(
+      %Shown{s | texts: said or one_of},
+      if (mark == nil), do: Naming.guessed(name), else: mark,
+      info.holds,
+      found
+    )
+  end
+
+  fn of_class(s: Shown, class: Naming.Class, holds: TypeName, found: Json.Value) :: Json.Value do
+    case class do
+      :shown -> value(s, holds, found)
+      :personal -> masked(s, found)
+      :secret -> if (found == :null), do: :null, else: text("#hidden")
+    end
+  end
+
+  # Case is ignored, so one person always has the same word.
+  fn masked(s: Shown, found: Json.Value) :: Json.Value do
+    case found do
+      :null -> :null
+      {:text, written} -> text(Guard.word(s.key, written))
+      {:int, number} -> text(Guard.word(s.key, "#{number}"))
+      {:array, items} -> listed(items, fn one -> masked(s, one) end)
+      _ -> text("#hidden")
+    end
+  end
+end

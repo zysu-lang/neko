@@ -1,0 +1,6 @@
+from std.codec import { Encode }
+
+mod Trouble do
+  pub struct error: String
+  derive Encode
+end

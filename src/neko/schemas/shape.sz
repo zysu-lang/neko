@@ -1,0 +1,145 @@
+from neko import { Neko }
+from std.io import { Log }
+from std.text import { Json }
+from neko.streams import { Wire }
+from std.net.http import { Kind }
+from neko.parameters import { TextDecoder }
+from std.codec import { Codec, Decode, DecodeError }
+from std.compile.annotations import { ShapeInfo, TypeName, TypeShape }
+
+# A type for the document: its name, and every record and union that it reaches.
+mod Shape do
+  pub type Wire = TypeShape(Codec.NoNote, Json.StructOptions, Json.UnionOptions, Json.FieldOptions, Json.VariantOptions)
+
+  # With the notes of Neko. A shape has one kind of note, so the compiler is asked more than once.
+  pub type Ruled = TypeShape(Codec.NoNote, Neko.Example, Codec.NoNote, Neko.FieldRule, Codec.NoNote)
+
+  # With `@seen`, for the log. The same records in the same order.
+  pub type Sighted = TypeShape(Codec.NoNote, Codec.NoNote, Codec.NoNote, Log.Seen, Codec.NoNote)
+
+  pub struct
+    name: TypeName,
+    parts: [{Wire, Ruled}],
+    sights: [Sighted] = [],
+    word: Node? = nil,
+    kind: Kind? = nil
+
+  pub fn of(type t) :: Shape do
+    let wire: {TypeName, [Wire]} = TypeShape.all(t)
+    let ruled: {TypeName, [Ruled]} = TypeShape.all(t)
+    let sighted: {TypeName, [Sighted]} = TypeShape.all(t)
+    let {name, wires} = wire
+    let {_, rules} = ruled
+    let {_, sights} = sighted
+
+    %Shape{name: name, parts: List.zip(wires, rules), sights: sights}
+  end
+
+  pub fn octets() :: Shape, do: %Shape{name: {:simple, "Binary"}, parts: []}
+
+  pub fn answered(shape: Shape, kind: Kind) :: Shape do
+    %Shape{if (kind.content == "application/json"), do: shape, else: octets() | kind: kind}
+  end
+
+  # A record here has its own `Decode`. Its format is found by running that on nothing.
+  pub fn of_text(type t) :: Shape when t: Decode do
+    let shape = of(t)
+
+    case {shape.name, shape.parts} do
+      {{:named, _}, [{{:struct, _, _, _, _}, _} | _]} -> %Shape{shape | word: word(t)}
+      _ -> shape
+    end
+  end
+
+  fn word(type t) :: Node when t: Decode do
+    var decoder = TextDecoder.new("")
+    let read: Result(t, DecodeError) = Decode.decode(&decoder)
+
+    case read do
+      {:error, error} -> Schema.typed(TextDecoder.asked(error))
+      {:ok, _} -> Schema.typed("string")
+    end
+  end
+
+  pub fn field(shape: Shape, name: String) :: Shape do
+    let found = case shape.parts do
+      [{{:struct, _, _, _, fields}, _} | _] ->
+        List.find(fields, fn field ->
+          let {:field, info, _} = field
+
+          info.name == name
+        end)
+
+      _ -> nil
+    end
+
+    case found do
+      nil -> shape
+      {:field, info, _} -> %Shape{name: info.holds, parts: List.drop(shape.parts, 1)}
+    end
+  end
+
+  pub fn full(part: {Wire, Ruled}) :: String do
+    let {wire, _} = part
+
+    info(wire).full
+  end
+
+  pub fn info(wire: Wire) :: ShapeInfo do
+    case wire do
+      {:struct, info, _, _, _} -> info
+      {:union, info, _, _, _} -> info
+    end
+  end
+
+  # Whether each alternative is only a name: :sold is, and {:limit, Int} is not. A capital letter is a type, and not
+  # a reason.
+  pub fn reasons(shape: Shape) :: [{String, Bool}] do
+    List.map(alternatives(shape), fn one ->
+      let {name, holds} = one
+
+      {name, holds == []}
+    end)
+  end
+
+  pub fn models(shape: Shape) :: [{String, String}] do
+    let records = List.flat_map(shape.parts, fn part ->
+      case part do
+        {{:struct, info, _, _, _}, _} -> [info.full]
+        _ -> []
+      end
+    end)
+
+    List.flat_map(alternatives(shape), fn one ->
+      case one do
+        {name, [{:named, full}]} -> if (List.member?(records, full)), do: [{name, full}], else: []
+        {name, [{:optional, {:named, full}}]} -> if (List.member?(records, full)), do: [{name, full}], else: []
+        _ -> []
+      end
+    end)
+  end
+
+  fn alternatives(shape: Shape) :: [{String, [TypeName]}] do
+    let found = case {shape.name, shape.parts} do
+      {{:choice, tags}, _} -> tags
+
+      {{:named, _}, [{{:union, _, _, _, variants}, _} | _]} ->
+        List.map(variants, fn variant ->
+          let {:variant, info, _, _} = variant
+
+          {info.tag, info.holds}
+        end)
+
+      _ -> []
+    end
+
+    List.filter(found, fn one -> reason?(one) end)
+  end
+
+  fn reason?(reason: {String, [TypeName]}) :: Bool do
+    let {name, _} = reason
+    let first = String.slice(name, 0, 1)
+
+    first == String.lower(first)
+  end
+end

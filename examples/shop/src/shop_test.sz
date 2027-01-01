@@ -1,0 +1,89 @@
+from std.os import { Processes }
+from neko import { App, Application, Neko, Response, TestClient }
+
+# The tests of the shop, without a port: zysu run --entry ShopTest
+# It is the app of Main with another store. Database.pool never runs.
+@Neko.app(from: Main, replace: [{Database.pool, ShopTest.pool}])
+mod ShopTest do
+  @Neko.provides(once: :app, close: Store.close)
+  pub fn pool() :: Store do
+    let users = [%User{id: 7, name: "Eva"}]
+
+    Store.pool(%Tables{users: users, stock: Map.from_pairs([{"pen", 3}])})
+  end
+
+  # No token needed: the user is always Eva.
+  @Neko.provides(once: :request)
+  pub fn eva() :: Session, do: %Session{user: %User{id: 7, name: "Eva"}}
+
+  pub fn main(args: [String]) :: :ok do
+    let wrong = tried(ShopTest, fn app -> whole(app) end) ++ tried(SignedIn, fn app -> signed_in(app) end) ++
+      one_function()
+
+    if (wrong == []), do: print("the shop is good"), else: failed(wrong)
+  end
+
+  fn failed(wrong: [String]) :: Never do
+    List.each(wrong, fn line -> print("FAILED " <> line) end)
+    Processes.exited(1)
+  end
+
+  fn tried(type m, test: (App) -> [String]) :: [String] when m: Application do
+    case Neko.open(m) do
+      {:error, why} ->
+        [why]
+
+      {:ok, app} ->
+        let wrong = test(app)
+
+        TestClient.close(app)
+        wrong
+    end
+  end
+
+  fn got(name: String, response: Response.Raw, status: Int, body: String) :: [String] do
+    let found = "#{response.status} #{Response.body_text(response)}"
+
+    if (found == "#{status} #{body}"), do: [], else: ["#{name}: #{found}, and not #{status} #{body}"]
+  end
+
+  # The second order asks for too much, and must leave nothing behind.
+  fn whole(app: App) :: [String] do
+    let token = [{"authorization", "Bearer token-of-ana"}]
+    let pens = "{\"owner\":7,\"item\":\"pen\",\"count\":2}"
+    let order = "{\"item\":\"pen\",\"count\":2}"
+
+    List.flatten(
+      [
+        got("the users of the test", TestClient.request(app, "GET", "/users"), 200, "[{\"id\":7,\"name\":\"Eva\"}]"),
+        got("no token", TestClient.request(app, "POST", "/orders", body: order), 401, "{\"error\":\"unauthorized\"}"),
+        got("two pens", TestClient.request(app, "POST", "/orders", headers: token, body: order), 201, pens),
+        got(
+          "two more of three",
+          TestClient.request(app, "POST", "/orders", headers: token, body: order),
+          409,
+          "{\"error\":\"out_of_stock\"}"
+        ),
+        got("mine", TestClient.request(app, "GET", "/orders", headers: token), 200, "[" <> pens <> "]")
+      ]
+    )
+  end
+
+  fn signed_in(app: App) :: [String] do
+    got("no token is asked for", TestClient.request(app, "GET", "/orders"), 200, "[]")
+  end
+
+  # A route is a function, so a test may call it directly.
+  fn one_function() :: [String] do
+    let store = pool()
+    let found = Users.show(7, store)
+    let nobody = Users.show(8, store)
+
+    Store.close(store)
+    if ({found, nobody} == {{:ok, %User{id: 7, name: "Eva"}}, {:error, :not_found}}), do: [], else: ["one function"]
+  end
+end
+
+@Neko.app(from: Main, replace: [{Database.pool, ShopTest.pool}, {Session.current, ShopTest.eva}])
+mod SignedIn do
+end

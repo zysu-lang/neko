@@ -1,0 +1,75 @@
+from std.form import { Upload }
+from neko import { Neko, Output }
+from std.io import { File, IoError }
+
+# The photos of every room, in a folder that is emptied when the chat ends.
+@Neko.router(tag: "photos")
+mod Photos do
+  # On the same disk as `upload_folder`, so that keeping a photo is only a rename.
+  @Neko.provides(once: :app, close: Photos.empty)
+  pub fn folder() :: Result(String, IoError) do
+    let place = "/var/tmp/neko-chat"
+
+    if (File.dir?(place)) do
+      {:ok, place}
+    else
+      with {:ok, _} <- File.mkdir(place) do
+        {:ok, place}
+      end
+    end
+  end
+
+  pub fn empty(folder: String) :: :ok | {:error, IoError} do
+    with {:ok, names} <- File.ls(folder) do
+      List.each(names, fn name ->
+        let _ = File.rm(folder <> "/" <> name)
+
+        :ok
+      end)
+      :ok
+    end
+  end
+
+  @Neko.post("/rooms/:room/photos", status: 201)
+  pub fn add(
+    room: String,
+    @Neko.depends(Photos.folder) folder: String,
+    @Neko.depends(Hall.open) hall: Pid(Hall.Message),
+    @Neko.form who: String,
+    @Neko.file(max_bytes: 5000000, types: ["image/jpeg"]) photo: Upload
+  ) :: {:ok, Photo} | {:error, :not_kept} do
+    # The generated file name cannot be guessed.
+    let name = case String.last_index_of(photo.path, "/") do
+      nil -> copy photo.path
+      at -> String.slice(photo.path, at + 1, String.byte_size(photo.path) - at - 1)
+    end
+
+    case Upload.keep(photo, folder <> "/" <> name) do
+      {:ok, _} ->
+        let kept = %Photo{who: who, address: "/photos/" <> name, size: photo.size}
+
+        send hall, {:tell, room, {:photo, copy kept}}
+        {:ok, kept}
+
+      {:error, _} -> {:error, :not_kept}
+    end
+  end
+
+  @Neko.stream("/photos/:name", type: "image/jpeg")
+  pub fn show(
+    name: String,
+    @Neko.depends(Photos.folder) folder: String,
+    @Neko.output out: Output
+  ) :: {:ok, Output} | {:error, :not_found} do
+    # A decoded %2F is a slash, and must not lead out of the folder.
+    if (String.contains?(name, "/")), do: {:error, :not_found}, else: copied(folder <> "/" <> name, 0, out)
+  end
+
+  fn copied(path: String, at: Int, out: Output) :: {:ok, Output} | {:error, :not_found} do
+    case File.read_at(path, at, 65536) do
+      {:ok, bytes} when Binary.size(bytes) == 0 -> {:ok, out}
+      {:ok, bytes} -> copied(path, at + Binary.size(bytes), Output.write_bytes(out, bytes))
+      {:error, _} -> {:error, :not_found}
+    end
+  end
+end

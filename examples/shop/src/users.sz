@@ -1,0 +1,41 @@
+from neko import { Neko }
+
+@Neko.router(prefix: "/users", tag: "Users")
+mod Users do
+  # All the users, by their number.
+  @Neko.get("/")
+  pub fn list(@Neko.query order: SortOrder = :asc, @Neko.depends(Database.pool) db: Store) :: [User] do
+    let users = Store.read(db).users
+
+    if (order == :asc), do: users, else: List.reverse(users)
+  end
+
+  # One user by its number. A number that nobody has is a 404, and so is a text.
+  @Neko.get("/:id")
+  pub fn show(
+    id: Int,
+    # Gives the name in capital letters.
+    @Neko.query loud: Bool = false,
+    @Neko.depends(Database.pool) db: Store
+  ) :: {:ok, User} | {:error, :not_found} do
+    let user = find(db, id)
+
+    cond do
+      user == nil -> {:error, :not_found}
+      loud -> {:ok, User.loud(user)}
+      true -> {:ok, user}
+    end
+  end
+
+  # Adds a user, who gets the next number.
+  @Neko.post("/", status: 201)
+  pub fn create(@Neko.body user: CreateUser, @Neko.depends(Database.transaction) db: Store) :: User do
+    let tables = Store.read(db)
+    let created = %User{id: List.length(tables.users) + 7, name: user.name}
+
+    Store.write(db, %Tables{tables | users: tables.users ++ [created]})
+    created
+  end
+
+  pub fn find(db: Store, id: Int) :: User?, do: List.find(Store.read(db).users, fn user -> user.id == id end)
+end

@@ -1,0 +1,261 @@
+from std.text import { Json }
+from neko.bodies import { BodyType }
+from neko import { Response, Shaped }
+from std.codec import { DecodeError }
+from neko.parameters import { FieldFault }
+from neko.routing import { Problem, Reason, Route, Sample }
+from neko.schemas import { Book, Names, Node, Schema, Shape }
+
+# The errors of a route: its reasons, and what Neko finds before it runs.
+mod ErrorDocument do
+  pub struct
+    own: Shaped.Own? = nil,
+    shape: Shape? = nil,
+    said: [Sample.Said] = []
+
+  struct Failure do
+    status: Int
+    name: String
+    schema: Node
+    example: String = ""
+    label: String = ""
+    sampled: Bool = false
+  end
+
+  pub fn of(own: Shaped.Own?, routes: [Route]) :: ErrorDocument do
+    let refusals = List.flat_map(routes, fn route -> route.refusals end)
+    let said = Sample.asked(List.flat_map(refusals, fn one -> one.samples end))
+    let shaped = if (own == nil), do: nil, else: Shaped.asked(own, %Problem{error: "internal"})
+
+    if (shaped == nil) do
+      %ErrorDocument{said: said}
+    else
+      let shape = shaped.shape
+
+      %ErrorDocument{own: own, shape: shape(), said: said}
+    end
+  end
+
+  pub fn shapes(errors: ErrorDocument, routes: [Route]) :: [Shape] do
+    let bodies = List.flat_map(routes, fn route -> bodies(route) end)
+
+    if (errors.shape == nil), do: bodies, else: [errors.shape | bodies]
+  end
+
+  fn bodies(route: Route) :: [Shape] do
+    List.flat_map(route.refusals, fn one -> if (one.body == nil), do: [], else: [one.body] end)
+  end
+
+  pub fn responses(errors: ErrorDocument, book: Book, route: Route) :: [{String, Node}] do
+    let own = List.uniq(statuses(route) ++ beside(route))
+    let known = reasons(errors, book, route) ++ sampled(errors, book, route) ++ List.map(own, fn status ->
+      found(errors, book, route, problem(status))
+    end)
+    let sorted = List.sort(List.uniq(List.map(known, fn one -> one.status end)), fn a, b -> a < b end)
+
+    List.map(sorted, fn status ->
+      {"#{status}", together(book, status, List.filter(known, fn one -> one.status == status end))}
+    end) ++ [{"default", others(errors, book, route)}]
+  end
+
+  # From 500 on the name appears only if the program writes the body.
+  fn reasons(errors: ErrorDocument, book: Book, route: Route) :: [Failure] do
+    List.flat_map(route.refusals, fn refusal ->
+      let body = refusal.body
+
+      List.flat_map(refusal.answers, fn answer ->
+        let status = answer.status
+
+        cond do
+          status == nil ->
+            []
+
+          body != nil ->
+            let schema = Book.schema(book, body.name)
+
+            [%Failure{status: status, name: answer.name, schema: schema, example: answer.example}]
+
+          true ->
+            [found(errors, book, route, %Problem{error: Reason.outside(status, answer.name), status: status})]
+        end
+      end)
+    end)
+  end
+
+  fn sampled(errors: ErrorDocument, book: Book, route: Route) :: [Failure] do
+    List.flat_map(route.refusals, fn refusal ->
+      let body = refusal.body
+      let mine = List.filter(errors.said, fn one ->
+        let {sample, _, _} = one
+
+        List.any?(refusal.samples, fn other -> Sample.same?(sample, other) end)
+      end)
+
+      List.map(mine, fn one ->
+        let {sample, status, written} = one
+        let failure = if (body == nil) do
+          found(errors, book, route, %Problem{error: Reason.outside(status, sample.reason), status: status})
+        else
+          let schema = Book.schema(book, body.name)
+
+          %Failure{status: status, name: sample.reason, schema: schema, example: written}
+        end
+
+        %Failure{failure | label: sample.name, sampled: true}
+      end)
+    end)
+  end
+
+  fn found(errors: ErrorDocument, book: Book, route: Route, problem: Problem) :: Failure do
+    let own = Shaped.on_route(errors.own, route.path)
+    let shaped = if (own == nil), do: nil, else: Shaped.asked(own, problem)
+    let shape = errors.shape
+
+    if (shaped == nil or shape == nil) do
+      let full = if (problem.fields == nil), do: Book.error_name(), else: Book.invalid_name()
+
+      %Failure{status: problem.status, name: problem.error, schema: Book.reference(book, full)}
+    else
+      %Failure{
+        status: Shaped.status(shaped.raw.status, problem.status),
+        name: problem.error,
+        schema: Book.schema(book, shape.name),
+        example: Response.body_text(shaped.raw)
+      }
+    end
+  end
+
+  fn together(book: Book, status: Int, all: [Failure]) :: Node do
+    let names = List.uniq(List.map(all, fn one ->
+      if (one.sampled), do: "#{one.name} in cases as its examples", else: one.name
+    end))
+    let found = List.uniq(List.flat_map(all, fn one -> example(one) end))
+    let examples = List.zip(Names.distinct(List.map(found, fn one -> name_of(one) end)), List.map(found, fn one ->
+      let {_, value} = one
+
+      value
+    end))
+
+    Schema.extended(failed(String.join(names, ", "), schemas(book, all), examples), Security.refused(status))
+  end
+
+  # The Neko error with fields covers the one without them.
+  fn schemas(book: Book, all: [Failure]) :: [Node] do
+    let found = List.uniq(List.map(all, fn one -> one.schema end))
+    let bare = List.member?(found, Book.reference(book, Book.error_name()))
+
+    List.filter(found, fn one -> not bare or one != Book.reference(book, Book.invalid_name()) end)
+  end
+
+  fn failed(text: String, schemas: [Node], examples: [{String, Node}]) :: Node do
+    let schema = case schemas do
+      [only] -> only
+      many -> Schema.object([{"oneOf", {:array, many}}])
+    end
+    let shown = if (examples == []), do: [], else: [{"examples", Schema.object(examples)}]
+    let media = Schema.object([{"application/json", Schema.object([{"schema", schema} | shown])}])
+
+    Schema.object([{"description", Schema.text(text)}, {"content", media}])
+  end
+
+  fn name_of(example: {String, Node}) :: String do
+    let {name, _} = example
+
+    name
+  end
+
+  fn example(one: Failure) :: [{String, Node}] do
+    let name = if (one.label == ""), do: one.name, else: "#{one.name}: #{one.label}"
+    let read: Result(Node, DecodeError) = Json.decode(Node, one.example)
+
+    case read do
+      {:ok, value} when one.example != "" -> [{name, Schema.object([{"value", value}])}]
+      _ -> []
+    end
+  end
+
+  fn others(errors: ErrorDocument, book: Book, route: Route) :: Node do
+    let unknown = List.flat_map(route.refusals, fn refusal ->
+      List.flat_map(refusal.answers, fn answer ->
+        if (answer.status == nil), do: [{answer.name, refusal.body}], else: []
+      end)
+    end)
+    let names = List.uniq(List.map(unknown, fn one ->
+      let {name, _} = one
+
+      name
+    end))
+    let written = List.flat_map(unknown, fn one ->
+      let {_, body} = one
+
+      if (body == nil), do: [], else: [Book.schema(book, body.name)]
+    end)
+    let shape = errors.shape
+    let own = if (shape == nil), do: Book.reference(book, Book.error_name()), else: Book.schema(book, shape.name)
+    let text = if (names == []) do
+      "Any other error"
+    else
+      String.join(names, ", ") <> ", with a status that depends on the case, or any other error"
+    end
+
+    failed(text, List.uniq(written ++ [own]), [])
+  end
+
+  fn statuses(route: Route) :: [Int] do
+    let of_body = cond do
+      Route.has_raw_body?(route) -> if (Route.guards_origin?(route)), do: [400, 403, 413], else: [400, 413]
+      List.any?(route.seen, fn one -> one.place == "body" end) -> [400, 413, 415, 422]
+      true -> []
+    end
+
+    # The 403 is for a page of another site.
+    let of_form = cond do
+      Route.has_form?(route) -> [400, 403, 413, 415, 422]
+      route.kind == :socket -> [403, 426]
+      true -> []
+    end
+    let of_values = if (List.any?(route.seen, fn one -> List.member?(["query", "header", "cookie"], one.place) end)) do
+      [422]
+    else
+      []
+    end
+    let of_path = if (List.any?(route.seen, fn one -> one.place == "path" end)), do: [404], else: []
+    let of_limit = if (List.length(route.limiters) > 0), do: [429], else: []
+
+    List.uniq(of_body ++ of_form ++ of_values ++ of_path ++ of_limit)
+  end
+
+  fn beside(route: Route) :: [Int] do
+    List.flat_map(route.refusals, fn refusal ->
+      List.flat_map(refusal.answers, fn answer ->
+        case answer.status do
+          status when status != nil and refusal.body == nil and shared?(status) -> [status]
+          _ -> []
+        end
+      end)
+    end)
+  end
+
+  fn shared?(status: Int) :: Bool, do: List.member?([400, 403, 404, 413, 415, 422, 426, 429], status)
+
+  fn problem(status: Int) :: Problem do
+    let missing = [%FieldFault{place: "body", path: "name", message: "is missing"}]
+    let name = case status do
+      400 -> "malformed"
+      403 -> "forbidden"
+      404 -> "not_found"
+      413 -> "too_large"
+      415 -> "unsupported_media_type"
+      422 -> "invalid"
+      426 -> "upgrade_required"
+      _ -> "too_many"
+    end
+
+    case status do
+      415 -> %Problem{error: name, status: status, fields: [BodyType.wanted()]}
+      422 -> %Problem{error: name, status: status, fields: missing}
+      429 -> %Problem{error: name, status: status, retry_after_s: 1}
+      _ -> %Problem{error: name, status: status}
+    end
+  end
+end

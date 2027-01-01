@@ -1,0 +1,66 @@
+from neko import { Neko }
+from std.os import { Processes }
+from std.os.Processes import { ExitReason }
+
+# One process that knows who is in each room.
+mod Hall do
+  pub type Message = {:enter, String, String, Pid(Rooms.Message)} | {:tell, String, News} | {:left, AnyPid, ExitReason}
+
+  struct Guest do
+    room: String
+    name: String
+    pid: Pid(Rooms.Message)
+  end
+
+  @Neko.provides(once: :app, close: Hall.close)
+  pub fn open() :: Pid(Message), do: spawn(fn -> hearing([]) end)
+
+  pub fn close(hall: Pid(Message)) :: :ok, do: Processes.kill(hall)
+
+  fn hearing(guests: [{AnyPid, Guest}]) :: :ok receives Message do
+    receive do
+      {:enter, room, name, pid} ->
+        Processes.monitor(pid, self(), fn who, why -> {:left, who, why} end)
+        let now = [{pid, %Guest{room: room, name: name, pid: pid}} | guests]
+
+        told(now, room, {:here, names(now, room)})
+        hearing(now)
+
+      {:tell, room, news} ->
+        told(guests, room, news)
+        hearing(guests)
+
+      {:left, who, _} ->
+        let {gone, now} = List.partition(guests, fn one ->
+          let {pid, _} = one
+
+          pid == who
+        end)
+
+        List.each(gone, fn one ->
+          let {_, guest} = one
+
+          told(now, guest.room, {:here, names(now, guest.room)})
+        end)
+        hearing(now)
+    end
+  end
+
+  fn told(guests: [{AnyPid, Guest}], room: String, news: News) :: :ok do
+    List.each(inside(guests, room), fn guest -> Processes.post(guest.pid, {:told, news}) end)
+  end
+
+  fn names(guests: [{AnyPid, Guest}], room: String) :: [String] do
+    List.sort(List.uniq(List.map(inside(guests, room), fn guest -> guest.name end)), fn a, b ->
+      String.before?(a, b)
+    end)
+  end
+
+  fn inside(guests: [{AnyPid, Guest}], room: String) :: [Guest] do
+    List.flat_map(guests, fn one ->
+      let {_, guest} = one
+
+      if (guest.room == room), do: [guest], else: []
+    end)
+  end
+end

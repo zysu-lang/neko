@@ -1,0 +1,106 @@
+from neko.bodies import { FileRule }
+from neko.security import { Challenge }
+from std.compile.annotations import { ParamInfo }
+from neko.schemas import { Book, Default, Node, Schema, Shape }
+
+# What a route or a dependency reads from the request.
+mod Seen do
+  pub struct
+    name: String,
+    place: String,
+    required: Bool,
+    shape: Shape,
+    default: String? = nil,
+    doc: String = "",
+    scheme: Challenge.Scheme? = nil,
+    signed: Bool = false,
+    file: FileRule? = nil,
+    raw: Bool = false,
+    # For `unknown: :refused`: the ignored names.
+    closed: [String]? = nil,
+    wrong: [String] = [],
+    news: Shape? = nil
+
+  pub fn file(info: ParamInfo, name: String, rule: FileRule) :: Seen do
+    let seen = of(info, name, Shape.octets())
+
+    %Seen{seen | file: rule, required: seen.required and not rule.many}
+  end
+
+  pub fn parameter?(seen: Seen) :: Bool, do: List.member?(["path", "query", "header", "cookie"], seen.place)
+
+  pub fn of(info: ParamInfo, name: String, shape: Shape) :: Seen do
+    %Seen{
+      name: name,
+      place: info.source,
+      required: not info.optional and info.default == nil,
+      shape: shape,
+      default: info.default,
+      doc: info.doc
+    }
+  end
+
+  # Defaults of cookies and credentials may be secrets, so the document leaves them out.
+  pub fn cookie(info: ParamInfo, name: String, shape: Shape) :: Seen, do: %Seen{of(info, name, shape) | default: nil}
+
+  # Headers and queries show their default, except the ones with a secret name.
+  pub fn asked(info: ParamInfo, name: String, shape: Shape) :: Seen do
+    let seen = of(info, name, shape)
+
+    if (secret?(name)), do: %Seen{seen | default: nil}, else: seen
+  end
+
+  fn secret?(name: String) :: Bool do
+    let words = ["authorization", "cookie", "key", "apikey", "token", "secret", "password", "auth", "session"]
+
+    List.any?(String.split(String.replace(String.lower(name), "_", "-"), "-"), fn word -> List.member?(words, word) end)
+  end
+
+  pub fn credential(info: ParamInfo, name: String, scheme: Challenge.Scheme?, shape: Shape) :: Seen do
+    %Seen{of(info, name, shape) | default: nil, scheme: scheme}
+  end
+
+  pub fn signed_cookie(info: ParamInfo, name: String) :: Seen do
+    let doc = String.trim("Signed by the server, which takes no other. " <> info.doc)
+
+    %Seen{of(info, name, Shape.of(String)) | place: "cookie", default: nil, signed: true, doc: doc}
+  end
+
+  pub fn parameter(seen: Seen, book: Book) :: Node do
+    let schema = Book.text_schema(book, seen.shape)
+    let default = Default.node(book, seen.default, seen.shape.name)
+    let whole = if (default == nil), do: schema, else: Schema.extended(schema, [{"default", default}])
+
+    Schema.object(
+      [
+        {"name", Schema.text(seen.name)},
+        {"in", Schema.text(seen.place)},
+        {"required", {:bool, seen.required or seen.place == "path"}},
+        {"schema", whole}
+      ] ++ Schema.described(seen.doc)
+    )
+  end
+
+  # A value read by two functions appears once, and is required if either needs it.
+  pub fn merged(all: [Seen]) :: [Seen], do: merged(all, [])
+
+  fn merged(all: [Seen], sink found: [Seen]) :: [Seen] do
+    case all do
+      [] ->
+        List.reverse(found)
+
+      [first | rest] ->
+        let {same, others} = List.partition(rest, fn one ->
+          one.place == first.place and one.scheme == first.scheme and same_name?(one, first)
+        end)
+        let required = List.any?([first | same], fn one -> one.required end)
+
+        merged(others, [%Seen{first | required: required} | found])
+    end
+  end
+
+  fn same_name?(a: Seen, b: Seen) :: Bool do
+    a.place == "body" or a.name == b.name or
+      (List.member?(["header", "credential"], a.place) and String.lower(a.name) == String.lower(b.name))
+  end
+end

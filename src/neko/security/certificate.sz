@@ -1,0 +1,34 @@
+from std.io import { File }
+from std.text import { Base64 }
+from std.crypto import { Sha256 }
+
+mod Certificate do
+  pub struct
+    chain: Binary,
+    hidden key: Binary,
+    chain_place: String = "",
+    key_place: String = "",
+    every_s: Int? = nil
+
+  pub fn read(chain: String, key: String, every_s: Int? = nil) :: Result(Certificate, String) do
+    if (every_s != nil and every_s < 1) do
+      {:error, "every_s: #{every_s} is not a number of seconds"}
+    else
+      with {:ok, written} <- content(chain), {:ok, secret} <- content(key) do
+        {:ok, %Certificate{chain: written, key: secret, chain_place: chain, key_place: key, every_s: every_s}}
+      end
+    end
+  end
+
+  # The same for the same two files. It reveals nothing of the key.
+  pub fn mark(certificate: Certificate) :: String do
+    Base64.encode_url(Sha256.digest(Binary.concat(certificate.chain, certificate.key)))
+  end
+
+  fn content(path: String) :: Result(Binary, String) do
+    case File.read(path) do
+      {:ok, text} -> {:ok, Binary.from_string(text)}
+      {:error, why} -> {:error, "#{path}: #{why}"}
+    end
+  end
+end

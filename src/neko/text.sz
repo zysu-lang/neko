@@ -1,0 +1,12 @@
+from std.net.http import { Answer, Given, Kind }
+
+# Plain text. A String goes out as JSON, with its quotes.
+mod Text do
+  pub struct text: String
+end
+
+impl Answer, for: Text do
+  fn kind(type self), do: %Kind{content: "text/plain; charset=utf-8"}
+
+  fn given(value), do: %Given{body: {:octets, Binary.from_string(value.text)}}
+end

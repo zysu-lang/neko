@@ -1,0 +1,6 @@
+from std.codec import { Decode, Encode }
+
+mod SortOrder do
+  pub type SortOrder = :asc | :desc
+  derive Encode, Decode
+end

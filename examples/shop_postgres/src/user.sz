@@ -1,0 +1,10 @@
+from std.codec import { Decode, Encode }
+
+mod User do
+  pub struct
+    id: Int,
+    name: String
+  derive Encode, Decode
+
+  pub fn loud(user: User) :: User, do: %User{user | name: String.upper(user.name)}
+end

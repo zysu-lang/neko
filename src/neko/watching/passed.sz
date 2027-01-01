@@ -1,0 +1,11 @@
+from neko import { Response }
+from neko.routing import { Problem }
+
+# What went through a route. Kept only with `bodies:`.
+mod Passed do
+  pub struct
+    asked: [Binary] = [],
+    given: [Response.Raw] = [],
+    broken: Bool = false,
+    problem: [Problem] = []
+end

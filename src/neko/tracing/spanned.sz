@@ -1,0 +1,9 @@
+from otel import { Span }
+
+protocol Spanned do
+  fn from_span(type self, span: Tracing.Open) :: self
+end
+
+impl Spanned, for: Span do
+  pub fn from_span(type self, span), do: span
+end

@@ -1,0 +1,4 @@
+# Implemented by the compiler for each module with @Neko.app, from the routes of its routers.
+protocol Application do
+  fn open(type self) :: Result(App, [String])
+end

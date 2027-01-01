@@ -1,0 +1,8 @@
+from std.codec import { Decode, Encode }
+
+mod KnownUser do
+  pub struct
+    id: Int,
+    hidden password: String?
+  derive Encode, Decode
+end

@@ -1,0 +1,72 @@
+from zypg import { Zypg }
+from neko import { Limiter, Neko, Passwords, Response, Sessions }
+
+# Logins with a browser. Programs still use a token.
+@Neko.router(tag: "Logins")
+mod Logins do
+  # A session ends after 30 minutes of silence, or 8 hours.
+  @Neko.provides(once: :app)
+  pub fn sessions(@Neko.depends(Database.pool) db: Zypg) :: Sessions(SessionTable) do
+    Sessions.in_store(%SessionTable{db: db}, silent_s: 1800, age_s: 28800)
+  end
+
+  @Neko.provides(once: :app, close: Passwords.close)
+  pub fn passwords() :: Passwords, do: Passwords.open(at_once: 2)
+
+  # Attempts for one user name, from any address.
+  @Neko.provides(once: :app, close: Limiter.close)
+  pub fn tries() :: Limiter, do: Limiter.open(10, :minute)
+
+  # Who is logged in. A route that asks for it does not run without a login.
+  @Neko.provides(once: :request)
+  pub fn person(
+    @Neko.cookie("__Host-session") token: String?,
+    @Neko.depends(Logins.sessions) sessions: Sessions(SessionTable)
+  ) :: {:ok, Int} | {:error, :unauthorized | :sessions_away} do
+    Sessions.find(sessions, token, Int)
+  end
+
+  # An unknown name takes as long as a wrong password.
+  @Neko.provides(once: :request)
+  pub fn known(
+    @Neko.body given: Login,
+    @Neko.depends(Logins.tries) tries: Limiter,
+    @Neko.depends(Logins.passwords) passwords: Passwords,
+    @Neko.depends(Database.traced) db: Zypg
+  ) :: {:ok, Int} | {:error, :too_many | :wrong_login} do
+    if (Limiter.passes?(tries, given.name)) do
+      let user = Database.done(Zypg.query_optional(db, KnownUser, %FindPassword{name: given.name}))
+      let stored = if (user == nil), do: nil, else: user.password
+      let right = Passwords.right?(passwords, given.password, stored)
+
+      if (user != nil and right), do: {:ok, user.id}, else: {:error, :wrong_login}
+    else
+      {:error, :too_many}
+    end
+  end
+
+  @Neko.post("/login", limit: {20, :minute})
+  pub fn login(
+    @Neko.depends(Logins.known) id: Int,
+    @Neko.cookie("__Host-session") before: String?,
+    @Neko.depends(Logins.sessions) sessions: Sessions(SessionTable)
+  ) :: {:ok, Response(:ok)} | {:error, :sessions_away} do
+    with {:ok, token} <- Sessions.start(sessions, id, instead_of: before) do
+      {:ok, Response.with_cookie(Response.of(:ok), "__Host-session", token, max_age_s: 28800)}
+    end
+  end
+
+  @Neko.get("/me")
+  pub fn me(@Neko.depends(Logins.person) id: Int) :: Int, do: id
+
+  @Neko.post("/logout")
+  pub fn logout(
+    @Neko.cookie("__Host-session") token: String?,
+    @Neko.depends(Logins.sessions) sessions: Sessions(SessionTable)
+  ) :: {:ok, Response(:ok)} | {:error, :sessions_away} do
+    case Sessions.stop(sessions, token) do
+      :ok -> {:ok, Response.without_cookie(Response.of(:ok), "__Host-session")}
+      {:error, why} -> {:error, why}
+    end
+  end
+end

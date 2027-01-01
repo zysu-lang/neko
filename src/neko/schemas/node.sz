@@ -1,0 +1,149 @@
+from std.text import { Json }
+from std.codec import { Decode, DecodeError, Decoder, Encode, Encoder }
+
+# JSON that keeps the order of its fields.
+mod Node do
+  pub type Node =
+    | :null
+    | {:bool, Bool}
+    | {:int, Int}
+    | {:number, String}
+    | {:text, String}
+    | {:array, [Node]}
+    | {:object, [{String, Node}]}
+
+  pub fn get(node: Node, key: String) :: Node? do
+    case node do
+      {:object, fields} -> value(List.find(fields, fn field -> named?(field, key) end))
+      _ -> nil
+    end
+  end
+
+  fn value(field: {String, Node}?) :: Node? do
+    case field do
+      nil -> nil
+      {_, found} -> found
+    end
+  end
+
+  fn named?(field: {String, Node}, key: String) :: Bool do
+    let {name, _} = field
+
+    name == key
+  end
+
+  pub fn extended(node: Node, added: [{String, Node}]) :: Node do
+    case {node, added} do
+      {{:object, fields}, [first | others]} -> extended({:object, placed(fields, first)}, others)
+      _ -> node
+    end
+  end
+
+  fn placed(fields: [{String, Node}], added: {String, Node}) :: [{String, Node}] do
+    let {key, _} = added
+
+    case fields do
+      [] -> [added]
+      [first | others] -> if (named?(first, key)), do: [added | others], else: [first | placed(others, added)]
+    end
+  end
+end
+
+impl Encode, for: Node do
+  pub fn encode(value, inout e) do
+    case value do
+      :null -> Encoder.null(&e)
+      {:bool, given} -> Encoder.bool(&e, given)
+      {:int, given} -> Encoder.int(&e, given)
+      {:number, given} -> Encoder.number_text(&e, given)
+      {:text, given} -> Encoder.string(&e, given)
+      {:array, items} -> Encode.encode(items, &e)
+      {:object, fields} -> object(&e, fields)
+    end
+  end
+
+  fn object(inout e: enc, fields: [{String, Node}]) :: :ok when enc: Encoder do
+    let count = List.length(fields)
+
+    Encoder.begin_map(&e, count)
+    for (field in List.with_index(fields)) do
+      let {{key, inside}, index} = field
+
+      if (Encoder.map_key(&e, key, index)), do: Encode.encode(inside, &e), else: :ok
+    end
+    Encoder.end_map(&e, count)
+  end
+end
+
+impl Decode, for: Node do
+  pub fn decode(inout d) do
+    case Decoder.kind(d) do
+      :list ->
+        with {:ok, _} <- Decoder.begin_list(&d) do
+          items(&d, [])
+        end
+
+      :map ->
+        with {:ok, _} <- Decoder.begin_map(&d) do
+          fields(&d, [])
+        end
+
+      _ ->
+        let value: Result(Json.Value, DecodeError) = Decode.decode(&d)
+
+        with {:ok, found} <- value do
+          {:ok, simple(found)}
+        end
+    end
+  end
+
+  fn simple(value: Json.Value) :: Node do
+    case value do
+      {:bool, given} -> {:bool, given}
+      {:int, given} -> {:int, given}
+      {:number, given} -> {:number, given}
+      {:text, given} -> {:text, given}
+      _ -> :null
+    end
+  end
+
+  fn items(inout d: dec, sink found: [Node]) :: Result(Node, DecodeError) when dec: Decoder do
+    case Decoder.next_element(&d) do
+      {:error, error} ->
+        {:error, error}
+
+      {:ok, false} ->
+        {:ok, {:array, List.reverse(found)}}
+
+      {:ok, true} ->
+        let item: Result(Node, DecodeError) = Decode.decode(&d)
+
+        case item do
+          {:ok, node} -> items(&d, [node | found])
+          {:error, error} -> {:error, error}
+        end
+    end
+  end
+
+  fn fields(inout d: dec, sink found: [{String, Node}]) :: Result(Node, DecodeError) when dec: Decoder do
+    case Decoder.next_key(&d) do
+      {:error, error} ->
+        {:error, error}
+
+      {:ok, next} ->
+        case next do
+          nil -> {:ok, {:object, List.reverse(found)}}
+          key -> field(&d, key, found)
+        end
+    end
+  end
+
+  fn field(inout d: dec, key: String, sink found: [{String, Node}]) :: Result(Node, DecodeError) when dec: Decoder do
+    let inside: Result(Node, DecodeError) = Decode.decode(&d)
+
+    case inside do
+      {:ok, node} -> fields(&d, [{key, node} | found])
+      {:error, error} -> {:error, error}
+    end
+  end
+end

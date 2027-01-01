@@ -1,0 +1,285 @@
+from neko import { Neko }
+from std.text import { Json }
+from std.compile.annotations.TypeShape import { FieldShape }
+from std.compile.annotations import { CompileError, ConstantValue, SourceAt, TypeName }
+
+mod ModelExample do
+  type Fields = [{String, ConstantValue}]
+
+  pub type Named = {String, ConstantValue}
+
+  # Runs at compile time. `at` is where the model is.
+  pub compile fn errors(note: Neko.Example, fields: [FieldShape(Neko.FieldRule)], at: SourceAt) :: [CompileError] do
+    let names = List.map(note.named, fn one ->
+      let {name, _} = one
+
+      name
+    end)
+    let wrong = cond do
+      List.member?(names, "") -> ["an example in named: has a name, and it is not empty"]
+      List.length(List.uniq(names)) != List.length(names) -> ["two examples in named: have the same name"]
+      true -> []
+    end
+
+    List.map(wrong, fn why -> CompileError.at(at, why) end) ++ List.flat_map(all(note), fn one ->
+      let {name, value} = one
+
+      case value do
+        {:record, _, values} -> List.flat_map(fields, fn field -> error(field, name, values) end)
+        _ -> []
+      end
+    end)
+  end
+
+  compile fn all(note: Neko.Example) :: [Named] do
+    let sample = note.sample
+
+    if (sample == nil), do: note.named, else: [{"", sample} | note.named]
+  end
+
+  compile fn error(shape: FieldShape(Neko.FieldRule), name: String, values: Fields) :: [CompileError] do
+    let {:field, field, _} = shape
+
+    List.map(broken(shape, values), fn why ->
+      CompileError.at(field.at, "the example#{shown(name)} breaks it: #{field.name} #{why}")
+    end)
+  end
+
+  compile fn shown(name: String) :: String, do: if (name == ""), do: "", else: " \"#{name}\""
+
+  compile fn broken(shape: FieldShape(Neko.FieldRule), values: Fields) :: [String] do
+    let {:field, field, rule} = shape
+    let why = case value(values, field.name) do
+      {:int, number} -> Rule.number_fault(rule, number)
+      {:text, text} -> Rule.text_fault(rule, text)
+      _ -> nil
+    end
+
+    if (why == nil), do: [], else: [why]
+  end
+
+  compile fn value(values: Fields, name: String) :: ConstantValue do
+    case values do
+      [] -> :nothing
+      [{key, found} | rest] -> if (key == name), do: found, else: value(rest, name)
+    end
+  end
+
+  # The compiler checks one model at a time, so nested models are checked when the app opens.
+  pub fn faults(shapes: [Shape]) :: [String] do
+    let parts = List.flat_map(shapes, fn shape -> shape.parts end)
+    let by_name = Map.from_pairs(List.map(parts, fn part -> {Shape.full(part), part} end))
+
+    List.uniq(List.flat_map(parts, fn part ->
+      List.flat_map(samples(part), fn one ->
+        let {name, value} = one
+
+        List.map(inside(by_name, value), fn why -> "the example#{shown(name)} of #{Shape.full(part)}: #{why}" end)
+      end)
+    end))
+  end
+
+  fn inside(parts: %{String => Book.Part}, value: ConstantValue?) :: [String] do
+    case value do
+      {:record, name, values} ->
+        of_record(Map.get(parts, name), values) ++ all_inside(parts, List.map(values, &second/1))
+
+      {:map, pairs} -> all_inside(parts, List.map(pairs, &second/1))
+
+      {:list, items} -> all_inside(parts, items)
+
+      {:tuple, items} -> all_inside(parts, items)
+
+      _ -> []
+    end
+  end
+
+  fn all_inside(parts: %{String => Book.Part}, values: [ConstantValue]) :: [String] do
+    List.flat_map(values, fn value -> inside(parts, value) end)
+  end
+
+  fn second(pair: {String, ConstantValue}) :: ConstantValue do
+    let {_, value} = pair
+
+    value
+  end
+
+  fn of_record(part: Book.Part?, values: Fields) :: [String] do
+    case part do
+      {_, {:struct, info, _, _, fields}} ->
+        List.flat_map(fields, fn field ->
+          let {:field, about, _} = field
+
+          List.map(broken(field, values), fn why -> "#{about.name} of #{info.name} #{why}" end)
+        end)
+
+      _ -> []
+    end
+  end
+
+  fn samples(part: Book.Part) :: [Named] do
+    case part do
+      {_, {:struct, _, _, note, _}} -> all(note)
+      _ -> []
+    end
+  end
+
+  # Leaves out an example with a hidden field, or with a type that has its own codec.
+  pub fn nodes(book: Book, part: Book.Part) :: [{String, Node}] do
+    known(List.map(samples(part), fn one ->
+      let {name, value} = one
+
+      {name, written(book, value, {:named, Shape.full(part)})}
+    end))
+  end
+
+  pub fn choices(book: Book, holds: TypeName) :: [{String, Node}] do
+    let found = case holds do
+      {:named, full} -> choices_of(book, Map.get(book.parts, full))
+      {:optional, inner} -> choices(book, inner)
+      _ -> []
+    end
+
+    List.map(found, fn one ->
+      let {name, node} = one
+
+      {if (name == ""), do: "example", else: name, node}
+    end)
+  end
+
+  fn choices_of(book: Book, part: Book.Part?) :: [{String, Node}] do
+    let found = if (part == nil), do: [], else: nodes(book, part)
+    let named = List.any?(found, fn one ->
+      let {name, _} = one
+
+      name != ""
+    end)
+
+    if (named), do: found, else: []
+  end
+
+  pub fn fields(book: Book, part: Book.Part) :: [{String, Node}] do
+    case {samples(part), part} do
+      {[{_, {:record, _, values}} | _], {{:struct, _, _, note, fields}, _}} ->
+        known(record(book, note, fields, values))
+
+      _ -> []
+    end
+  end
+
+  fn known(fields: [{String, Node?}]) :: [{String, Node}] do
+    List.flat_map(fields, fn field ->
+      let {name, node} = field
+
+      if (node == nil), do: [], else: [{name, node}]
+    end)
+  end
+
+  fn written(book: Book, value: ConstantValue, holds: TypeName) :: Node? do
+    case holds do
+      {:optional, inner} -> if (value == :nothing), do: :null, else: written(book, value, inner)
+      {:named, full} -> if (Book.own_form?(book, full)), do: nil, else: named(book, value, Map.get(book.parts, full))
+      _ -> plain(book, value, holds)
+    end
+  end
+
+  fn plain(book: Book, value: ConstantValue, holds: TypeName) :: Node? do
+    case {value, holds} do
+      {{:int, number}, _} -> {:int, number}
+      {{:float, number}, _} -> {:number, Float.show(number)}
+      {{:bool, flag}, _} -> {:bool, flag}
+      {{:text, text}, _} -> {:text, text}
+      {{:atom, name}, _} -> {:text, name}
+      {{:list, items}, {:list, inner}} -> array(List.map(items, fn item -> written(book, item, inner) end))
+      {{:tuple, items}, {:tuple, types}} -> array(each(book, items, types))
+      {{:map, pairs}, {:map, inner}} -> object(List.map(pairs, fn pair -> entry(book, pair, inner) end))
+      _ -> nil
+    end
+  end
+
+  fn each(book: Book, items: [ConstantValue], types: [TypeName]) :: [Node?] do
+    List.zip_with(items, types, fn item, holds -> written(book, item, holds) end)
+  end
+
+  fn entry(book: Book, pair: {String, ConstantValue}, holds: TypeName) :: {String, Node?} do
+    let {name, value} = pair
+
+    {name, written(book, value, holds)}
+  end
+
+  fn array(items: [Node?]) :: Node? do
+    let known = List.flat_map(items, fn item -> if (item == nil), do: [], else: [item] end)
+
+    if (List.length(known) == List.length(items)), do: {:array, known}, else: nil
+  end
+
+  fn object(fields: [{String, Node?}]) :: Node? do
+    let known = known(fields)
+
+    if (List.length(known) == List.length(fields)), do: {:object, known}, else: nil
+  end
+
+  fn named(book: Book, value: ConstantValue, part: Book.Part?) :: Node? do
+    case {value, part} do
+      {{:record, _, values}, {{:struct, _, _, note, fields}, _}} -> object(record(book, note, fields, values))
+
+      {{:atom, name}, {{:union, _, _, note, variants}, _}} -> variant(book, note, variants, name, [])
+
+      {{:tuple, [{:atom, name} | held]}, {{:union, _, _, note, variants}, _}} ->
+        variant(book, note, variants, name, held)
+
+      _ -> nil
+    end
+  end
+
+  fn record(
+    book: Book,
+    note: Json.StructOptions,
+    fields: [FieldShape(Json.FieldOptions)],
+    values: Fields
+  ) :: [{String, Node?}] do
+    List.flat_map(fields, fn field ->
+      let {:field, info, own} = field
+      let given = value(values, info.name)
+
+      if (own.skip or (own.omit_nil and given == :nothing)) do
+        []
+      else
+        [{Json.wire_name(note, info, own), written(book, given, info.holds)}]
+      end
+    end)
+  end
+
+  fn variant(
+    book: Book,
+    note: Json.UnionOptions,
+    variants: [Book.WireVariant],
+    name: String,
+    held: [ConstantValue]
+  ) :: Node? do
+    case List.find(variants, fn one -> Book.tag(one) == name end) do
+      nil ->
+        nil
+
+      found ->
+        let first = {:text, Book.wire_name(note, found)}
+
+        if (held == [] and note.tag == nil) do
+          first
+        else
+          object([{Json.tag_name(note), first} | beside(book, found, held)])
+        end
+    end
+  end
+
+  fn beside(book: Book, one: Book.WireVariant, held: [ConstantValue]) :: [{String, Node?}] do
+    let {:variant, info, _, inside} = one
+
+    case {held, inside} do
+      {[], _} -> []
+      {[{:record, _, values}], {:struct, _, _, note, fields}} -> record(book, note, fields, values)
+      {[_], _} -> List.map(each(book, held, info.holds), fn node -> {"value", node} end)
+      _ -> [{"values", array(each(book, held, info.holds))}]
+    end
+  end
+end

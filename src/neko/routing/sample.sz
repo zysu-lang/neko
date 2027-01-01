@@ -1,0 +1,91 @@
+from neko.serving import { Log }
+from neko.schemas import { Shape }
+
+# An example of a reason with a value, and the answer of the program to it. A reason whose model has no example
+# appears once, without one.
+mod Sample do
+  pub struct
+    reason: String,
+    name: String = "",
+    model: String,
+    ask: (() -> {Int, String})? = nil
+
+  pub type Said = {Sample, Int, String}
+
+  fn own_ms() :: Int, do: 2000
+
+  pub fn all(shape: Shape, samples: [{String, String, () -> s}]) :: [Sample] when s: Sampled do
+    List.flat_map(Shape.models(shape), fn held ->
+      let {reason, model} = held
+      let found = List.flat_map(samples, fn one ->
+        let {of, name, ask} = one
+
+        if (of == reason) do
+          [%Sample{reason: copy of, name: copy name, model: model, ask: fn -> Sampled.said(ask()) end}]
+        else
+          []
+        end
+      end)
+
+      case found do
+        [] -> [%Sample{reason: reason, model: model}]
+        _ -> found
+      end
+    end)
+  end
+
+  # An example whose function breaks, is late or gives no error status is logged, and the app still opens.
+  pub fn asked(samples: [Sample]) :: [Said] do
+    let once = List.reduce(samples, [], fn one, found ->
+      if (List.any?(found, fn other -> same?(one, other) end)), do: found, else: [one | found]
+    end)
+
+    unwritten(once)
+    List.flat_map(List.reverse(once), fn one -> answered(one) end)
+  end
+
+  pub fn same?(one: Sample, other: Sample) :: Bool do
+    one.reason == other.reason and one.name == other.name and one.model == other.model
+  end
+
+  fn answered(one: Sample) :: [Said] do
+    let ask = one.ask
+
+    if (ask == nil) do
+      []
+    else
+      let said: {Int, String}? = case ask() with_timeout own_ms() do
+        given -> given
+        exception _ -> nil
+      end
+
+      case said do
+        {status, body} when Reason.error?(status) -> [{one, status, body}]
+        nil -> skipped(one, "the function with @Neko.on_error broke or was late")
+        {0, _} -> skipped(one, "its answer has no status")
+        {status, _} -> skipped(one, "its status #{status} is not from 400 to 599")
+      end
+    end
+  end
+
+  fn skipped(one: Sample, why: String) :: [Said] do
+    let example = if (one.name == ""), do: "the example", else: "the example \"#{one.name}\""
+
+    Log.warning("#{example} of #{one.model} for :#{one.reason} is not in the documents: #{why}")
+    []
+  end
+
+  fn unwritten(samples: [Sample]) :: :ok do
+    let left = List.filter(samples, fn one -> one.ask == nil end)
+    let reasons = List.map(List.reverse(left), fn one -> "{:#{one.reason}, #{one.model}}" end)
+
+    if (reasons != []) do
+      Log.warning(
+        "the documents do not say the status of #{String.join(reasons, ", ")}: write @Neko.example(%{...}) above " <>
+          "the struct of the model"
+      )
+    else
+      :ok
+    end
+  end
+end

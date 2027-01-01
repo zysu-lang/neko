@@ -1,0 +1,29 @@
+from neko import { Neko }
+
+@Neko.app(title: "Shop", version: "1.0", routers: [Users, Orders], middleware: [RequestLog.timed])
+mod Main do
+  pub type Reason = :not_found | :unauthorized | :out_of_stock
+
+  # Every reason of this shop. A new one does not compile until it is here.
+  @Neko.on_error
+  pub fn status(reason: Reason) :: Int do
+    case reason do
+      :not_found -> 404
+      :unauthorized -> 401
+      :out_of_stock -> 409
+    end
+  end
+
+  pub fn main(args: [String]) :: :ok do
+    case args do
+      ["routes"] -> Neko.print_routes(Main)
+      ["port", text] -> on_port(String.to_int(text))
+      _ -> Neko.run(Main, port: 8080)
+    end
+  end
+
+  # zysu run -- port 8081
+  fn on_port(port: Int?) :: :ok do
+    if (port == nil), do: print("port needs a number"), else: Neko.run(Main, port: port)
+  end
+end

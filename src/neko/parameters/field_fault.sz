@@ -1,0 +1,10 @@
+from std.text import { Json }
+from std.codec import { Encode }
+
+mod FieldFault do
+  pub struct @Json.json(name: "in")
+    place: String,
+    path: String,
+    message: String
+  derive Encode
+end

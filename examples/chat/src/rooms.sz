@@ -1,0 +1,32 @@
+from neko import { Neko, Socket }
+
+@Neko.router(prefix: "/rooms", tag: "rooms")
+mod Rooms do
+  pub type Message = {:socket, Socket.Event(Asked)} | {:told, News}
+
+  # A person in a room. Say {"words": "..."}, and hear all that happens there.
+  @Neko.socket("/:room", message_bytes: 16384)
+  pub fn enter(
+    room: String,
+    @Neko.query who: String,
+    @Neko.depends(Hall.open) hall: Pid(Hall.Message),
+    @Neko.connection(as: :socket) socket: Socket(Asked, News)
+  ) :: :ok receives Message do
+    send hall, {:enter, room, who, self()}
+    talking(room, who, hall, socket)
+  end
+
+  fn talking(room: String, who: String, hall: Pid(Hall.Message), socket: Socket(Asked, News)) :: :ok receives Message do
+    receive do
+      {:socket, {:said, asked}} ->
+        send hall, {:tell, room, {:said, %Said{who: copy who, words: asked.words}}}
+        talking(room, who, hall, socket)
+
+      {:told, news} ->
+        Socket.say(socket, news)
+        talking(room, who, hall, socket)
+
+      {:socket, :closed} -> :ok
+    end
+  end
+end

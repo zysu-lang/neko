@@ -1,0 +1,43 @@
+from neko.parameters import { Percent }
+
+# Pieces are decoded after the split, so that %2F adds no piece and %3A no verb.
+mod Asked do
+  pub struct
+    pieces: [String],
+    # Set when the last piece has a `:`: the text after it, and the pieces without it.
+    verb: String? = nil,
+    before: [String] = []
+
+  pub fn of(path: String) :: Result(Asked, :bad_escape) do
+    let written = RoutePath.split(path)
+
+    with {:ok, pieces} <- decoded(written, []) do
+      case List.last(written) do
+        last when last != nil and String.contains?(last, ":") -> with_verb(pieces, last)
+        _ -> {:ok, %Asked{pieces: pieces}}
+      end
+    end
+  end
+
+  fn with_verb(pieces: [String], last: String) :: Result(Asked, :bad_escape) do
+    let parts = String.split(last, ":")
+    let named = List.take(parts, List.length(parts) - 1)
+
+    with {:ok, name} <- Percent.decoded(String.join(named, ":")),
+         {:ok, verb} <- Percent.decoded(String.join(List.drop(parts, List.length(named)), "")) do
+      {:ok, %Asked{pieces: pieces, verb: verb, before: List.take(pieces, List.length(pieces) - 1) ++ [name]}}
+    end
+  end
+
+  fn decoded(written: [String], sink found: [String]) :: Result([String], :bad_escape) do
+    case written do
+      [] ->
+        {:ok, List.reverse(found)}
+
+      [piece | rest] ->
+        with {:ok, text} <- Percent.decoded(piece) do
+          decoded(rest, [text | found])
+        end
+    end
+  end
+end

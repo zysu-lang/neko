@@ -1,0 +1,104 @@
+from neko import { Neko }
+from std.codec import { Codec, DecodeError, Encode, Encoder }
+
+# An encoder that writes nothing and checks each field against its rule.
+mod Validator do
+  pub type Fault = {[DecodeError.Step], String}
+
+  pub struct
+    path: [DecodeError.Step] = [],
+    rule: Neko.FieldRule,
+    faults: [Fault] = []
+
+  pub fn faults(value: t) :: [Fault] when t: Encode do
+    var walk = %Validator{rule: Rule.none()}
+
+    Encode.encode(value, &walk)
+    List.reverse(walk.faults)
+  end
+
+  # The rule of a field does not apply to what is inside it.
+  pub fn enter(inout walk: Validator, step: DecodeError.Step) :: :ok do
+    walk.path = [step | walk.path]
+    walk.rule = Rule.none()
+    :ok
+  end
+
+  pub fn move(inout walk: Validator, step: DecodeError.Step, rule: Neko.FieldRule) :: :ok do
+    walk.path = [step | List.drop(walk.path, 1)]
+    walk.rule = rule
+    :ok
+  end
+
+  pub fn leave(inout walk: Validator) :: :ok do
+    walk.path = List.drop(walk.path, 1)
+    :ok
+  end
+
+  pub fn note(inout walk: Validator, fault: String?) :: :ok do
+    case fault do
+      nil -> :ok
+
+      message ->
+        walk.faults = [{List.reverse(walk.path), message} | walk.faults]
+        :ok
+    end
+  end
+end
+
+impl Encoder, for: Validator do
+  annotations struct_note: Codec.NoNote, type_note: Codec.NoNote,
+              field_note: Neko.FieldRule, variant_note: Codec.NoNote
+
+  compile fn field_key(record, field, note), do: field.name
+
+  compile fn variant_key(union, variant, note), do: variant.tag
+
+  fn null(inout e), do: :ok
+
+  fn bool(inout e, value), do: :ok
+
+  fn int(inout e, value), do: Validator.note(&e, Rule.number_fault(e.rule, value))
+
+  fn uint64(inout e, value), do: :ok
+
+  fn number_text(inout e, text), do: :ok
+
+  fn float(inout e, value), do: :ok
+
+  fn string(inout e, value), do: Validator.note(&e, Rule.text_fault(e.rule, value))
+
+  fn binary(inout e, value), do: :ok
+
+  fn scalar(inout e, kind, text, common), do: Validator.note(&e, Rule.text_fault(e.rule, text))
+
+  fn begin_list(inout e, count), do: Validator.enter(&e, {:index, 0})
+
+  # Recursion is bounded by the 256 levels that JSON accepts.
+  fn element(inout e, index), do: Validator.move(&e, {:index, index}, Rule.none()) == :ok
+
+  fn end_list(inout e, count), do: Validator.leave(&e)
+
+  fn begin_map(inout e, count), do: Validator.enter(&e, {:key, ""})
+
+  fn map_key(inout e, key, index), do: Validator.move(&e, {:key, key}, Rule.none()) == :ok
+
+  fn end_map(inout e, count), do: Validator.leave(&e)
+
+  fn begin_record(inout e, name, fields, note), do: Validator.enter(&e, {:field, name})
+
+  fn field(inout e, key, index, absent, record, note) do
+    Validator.move(&e, {:field, key}, note)
+    not absent
+  end
+
+  fn end_record(inout e, note), do: Validator.leave(&e)
+
+  fn begin_variant(inout e, key, index, shape, payloads, note, variant), do: Validator.enter(&e, {:variant, key}) == :ok
+
+  fn end_variant(inout e, shape, note), do: Validator.leave(&e)
+
+  fn enum(inout e, key, index, note, variant), do: :ok
+
+  fn fail(inout e, message), do: :ok
+end

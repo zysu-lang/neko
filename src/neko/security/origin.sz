@@ -1,0 +1,29 @@
+from neko import { Request }
+
+# Blocks forms and sockets sent by pages of other sites, which a browser sends with the cookies of the visitor and no
+# preflight. Origins in `cors:` are allowed. With "*" none is allowed to use a login.
+mod Origin do
+  pub fn trusted?(request: Request, cors: Cors?) :: Bool do
+    let origin = Request.find(request.headers, "origin")
+
+    cond do
+      # Set by the browser, and still right behind a proxy that changes the host.
+      Request.find(request.headers, "sec-fetch-site") == "same-origin" -> true
+
+      origin == nil -> true
+
+      host(origin) == String.lower(request.host) -> true
+
+      cors == nil -> false
+
+      true -> List.member?(cors.origins, origin)
+    end
+  end
+
+  fn host(origin: String) :: String do
+    case String.split_once(String.lower(origin), "://") do
+      {_, host} -> host
+      nil -> ""
+    end
+  end
+end

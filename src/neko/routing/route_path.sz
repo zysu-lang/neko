@@ -1,0 +1,205 @@
+# /users, /users/:id, /users/:id:invite or /files/*rest. `:_` and `*_` match without a name. A parameter `_id` reads
+# `:id`, so no name in a path begins with _.
+mod RoutePath do
+  pub type Piece = {:fixed, String} | {:one, String} | {:rest, String}
+    # `:id:invite`, only at the end.
+    | {:verb, String, String}
+
+  pub struct
+    text: String,
+    pieces: [Piece]
+
+  pub fn parse(text: String) :: Result(RoutePath, String) do
+    let pieces = List.map(split(text), fn written -> piece(written) end)
+    let half = half_name(pieces)
+
+    cond do
+      not String.starts_with?(text, "/") -> {:error, "a path starts with /"}
+      List.any?(pieces, fn one -> name(one) == "" end) -> {:error, "a piece is empty"}
+      rest_inside?(pieces) -> {:error, "*name can only be the last piece"}
+      wrong_verb(pieces) != nil -> {:error, "#{wrong_verb(pieces)}"}
+      half != nil -> {:error, half}
+      repeated?(pieces) -> {:error, "a name is there twice"}
+      wrong_name(pieces) != nil -> {:error, "#{wrong_name(pieces)} is not a name; it has letters, digits and _"}
+      true -> {:ok, %RoutePath{text: text, pieces: pieces}}
+    end
+  end
+
+  pub fn split(path: String) :: [String] do
+    let inside = trimmed(path)
+
+    if (inside == ""), do: [], else: String.split(inside, "/")
+  end
+
+  fn trimmed(path: String) :: String do
+    let start = if (String.starts_with?(path, "/")), do: 1, else: 0
+    let size = String.byte_size(path)
+    let past = if (size > start and String.ends_with?(path, "/")), do: size - 1, else: size
+
+    String.slice(path, start, past - start)
+  end
+
+  fn piece(written: String) :: Piece do
+    cond do
+      String.starts_with?(written, ":") -> named_piece(after_mark(written))
+      String.starts_with?(written, "*") -> {:rest, after_mark(written)}
+      true -> {:fixed, written}
+    end
+  end
+
+  fn named_piece(written: String) :: Piece do
+    case String.split(written, ":") do
+      [name, first | others] -> {:verb, name, String.join([first | others], ":")}
+      _ -> {:one, written}
+    end
+  end
+
+  fn after_mark(written: String) :: String, do: String.slice(written, 1, String.byte_size(written) - 1)
+
+  fn name(piece: Piece) :: String do
+    case piece do
+      {:fixed, text} -> text
+      {:one, name} -> name
+      {:rest, name} -> name
+      {:verb, name, _} -> name
+    end
+  end
+
+  fn wrong_verb(pieces: [Piece]) :: String? do
+    case pieces do
+      [] -> nil
+
+      [{:verb, name, verb}, _ | _] -> ":#{name}:#{verb} can only be the last piece"
+
+      [{:verb, name, verb} | _] when not verb?(verb) ->
+        "\"#{verb}\" after :#{name} is not a verb; it begins with a letter and has letters, digits, - and _"
+
+      [_ | others] -> wrong_verb(others)
+    end
+  end
+
+  fn verb?(text: String) :: Bool do
+    let known = "abcdefghijklmnopqrstuvwxyz0123456789_-"
+    let first = String.byte_at(text <> "-", 0)
+    let letter = (first >= 97 and first <= 122) or (first >= 65 and first <= 90)
+
+    letter and List.all?(String.chars(String.lower(text)), fn one -> String.contains?(known, one) end)
+  end
+
+  fn rest_inside?(pieces: [Piece]) :: Bool do
+    case pieces do
+      [{:rest, _}, _ | _] -> true
+      [_ | others] -> rest_inside?(others)
+      [] -> false
+    end
+  end
+
+  fn repeated?(pieces: [Piece]) :: Bool do
+    let names = names(%RoutePath{text: "", pieces: pieces})
+
+    List.length(names) != List.length(List.uniq(names))
+  end
+
+  # The first `:_id` or `*_rest`, and what to write instead.
+  fn half_name(pieces: [Piece]) :: String? do
+    case List.find(pieces, fn one ->
+      not fixed?(one) and name(one) != "_" and String.starts_with?(name(one), "_")
+    end) do
+      nil ->
+        nil
+
+      found ->
+        let mark = case found do
+          {:rest, _} -> "*"
+          _ -> ":"
+        end
+        let whole = bare(name(found))
+        let other = if (whole == "") do
+          ""
+        else
+          ", or #{mark}#{whole} for the parameter #{whole}, also when it is written _#{whole}"
+        end
+
+        "#{mark}#{name(found)} is half a name; write #{mark}_ for a piece that nobody reads#{other}"
+    end
+  end
+
+  fn bare(name: String) :: String, do: if (String.starts_with?(name, "_")), do: bare(after_mark(name)), else: name
+
+  pub fn half_name(text: String) :: String?, do: half_name(List.map(split(text), fn written -> piece(written) end))
+
+  # Names must be valid identifiers, so none can be the same as `ignored-1`.
+  fn wrong_name(pieces: [Piece]) :: String? do
+    let known = "abcdefghijklmnopqrstuvwxyz0123456789_"
+
+    List.find(names(%RoutePath{text: "", pieces: pieces}), fn name ->
+      List.any?(String.chars(String.lower(name)), fn one -> not String.contains?(known, one) end)
+    end)
+  end
+
+  fn fixed?(piece: Piece) :: Bool do
+    case piece do
+      {:fixed, _} -> true
+      {:one, _} -> false
+      {:rest, _} -> false
+      {:verb, _, _} -> false
+    end
+  end
+
+  pub fn names(path: RoutePath) :: [String] do
+    List.flat_map(path.pieces, fn piece -> if (fixed?(piece) or name(piece) == "_"), do: [], else: [name(piece)] end)
+  end
+
+  pub fn said(text: String) :: [String] do
+    names(%RoutePath{text: text, pieces: List.map(split(text), fn written -> piece(written) end)})
+  end
+
+  pub fn written(path: RoutePath, name: String) :: String do
+    if (List.member?(path.pieces, {:rest, name})), do: "*" <> name, else: ":" <> name
+  end
+
+  # OpenAPI needs a name for every piece: /shops/:_/x/*_ becomes /shops/:ignored-1/x/*ignored-2.
+  pub fn numbered(text: String) :: String, do: "/" <> String.join(numbered(split(text), 1), "/")
+
+  fn numbered(pieces: [String], next: Int) :: [String] do
+    case pieces do
+      [] -> []
+      [":_" | rest] -> [":ignored-#{next}" | numbered(rest, next + 1)]
+      ["*_" | rest] -> ["*ignored-#{next}" | numbered(rest, next + 1)]
+      [":_:" <> verb | rest] -> [":ignored-#{next}:#{verb}" | numbered(rest, next + 1)]
+      [piece | rest] -> [piece | numbered(rest, next)]
+    end
+  end
+
+  pub fn ignored(path: RoutePath) :: [String] do
+    let all = List.filter(path.pieces, fn piece -> not fixed?(piece) and name(piece) == "_" end)
+
+    counted(List.length(all), [])
+  end
+
+  fn counted(left: Int, found: [String]) :: [String] do
+    if (left == 0), do: found, else: counted(left - 1, ["ignored-#{left}" | found])
+  end
+
+  pub fn parted(written: String) :: {String, String} do
+    case piece(written) do
+      {:verb, name, verb} -> {name, ":" <> verb}
+      other -> {name(other), ""}
+    end
+  end
+
+  pub fn bound(path: RoutePath, given: [String]) :: [{String, String}], do: bound(path.pieces, given, [])
+
+  fn bound(pieces: [Piece], given: [String], sink found: [{String, String}]) :: [{String, String}] do
+    case {pieces, given} do
+      {[{:rest, "_"} | _], _} -> found
+      {[{:one, "_"} | others], [_ | left]} -> bound(others, left, found)
+      {[{:rest, name} | _], _} -> [{name, String.join(given, "/")} | found]
+      {[{:one, name} | others], [value | left]} -> bound(others, left, [{name, value} | found])
+      {[{:verb, "_", _} | _], _} -> found
+      {[{:verb, name, _} | _], [value | _]} -> [{name, value} | found]
+      {[{:fixed, _} | others], [_ | left]} -> bound(others, left, found)
+      _ -> found
+    end
+  end
+end

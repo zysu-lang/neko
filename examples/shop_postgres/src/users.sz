@@ -1,0 +1,41 @@
+from neko import { Neko }
+from zypg import { Zypg }
+
+@Neko.router(prefix: "/users", tag: "Users")
+mod Users do
+  # All the users, by their number.
+  @Neko.get("/")
+  pub fn list(@Neko.query order: SortOrder = :asc, @Neko.depends(Database.traced) db: Zypg) :: [User] do
+    Database.done(Zypg.query(db, User, %ListUsers{last_first: order == :desc}))
+  end
+
+  # One user by its number. A number that nobody has is a 404, and so is a text.
+  @Neko.get("/:id")
+  pub fn show(
+    id: Int,
+    # Gives the name in capital letters.
+    @Neko.query loud: Bool = false,
+    @Neko.depends(Database.traced) db: Zypg
+  ) :: {:ok, User} | {:error, :not_found} do
+    let user = Database.done(Zypg.query_optional(db, User, %FindUser{id: id}))
+
+    cond do
+      user == nil -> {:error, :not_found}
+      loud -> {:ok, User.loud(user)}
+      true -> {:ok, user}
+    end
+  end
+
+  # Adds a user, who gets the next number. Two of them cannot have the same name.
+  @Neko.post("/", status: 201)
+  pub fn create(
+    @Neko.body user: CreateUser,
+    @Neko.depends(Database.transaction) db: Zypg
+  ) :: {:ok, User} | {:error, :name_taken} do
+    case Zypg.query_one(db, User, %AddUser{name: user.name, age: user.age}) do
+      {:ok, created} -> {:ok, created}
+      {:error, {:unique_violation, "users_name_key"}} -> {:error, :name_taken}
+      {:error, why} -> Database.broke(why)
+    end
+  end
+end

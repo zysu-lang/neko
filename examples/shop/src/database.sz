@@ -1,0 +1,17 @@
+from neko import { Neko }
+
+mod Database do
+  @Neko.provides(once: :app, close: Store.close)
+  pub fn pool() :: Store, do: Store.pool(Tables.sample())
+
+  @Neko.provides(once: :request, ended: Database.finished)
+  pub fn transaction(@Neko.depends(Database.pool) pool: Store) :: Store, do: Store.begin(pool)
+
+  # Commits only when the answer is good.
+  pub fn finished(db: Store, how: Neko.Ending) :: :ok | {:error, String} do
+    case how do
+      {:answered, status} when status < 400 -> Store.commit(db)
+      _ -> Store.rollback(db)
+    end
+  end
+end

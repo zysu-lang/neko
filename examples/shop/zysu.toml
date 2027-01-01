@@ -1,0 +1,6 @@
+[project]
+name = "shop"
+entry = "src/main.sz:Main.main"
+
+[dependencies.neko]
+path = "../.."

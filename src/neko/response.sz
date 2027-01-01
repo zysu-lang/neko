@@ -1,0 +1,199 @@
+from neko.serving import { Log }
+from std.codec import { Encode }
+from neko.routing import { Problem }
+from std.net.http import { Answer, Kind }
+from neko.security import { CookieKeys, SetCookie }
+
+# What a route answers when more than a value is needed.
+# Printing the whole response hides its value, headers, body and cookies. Printing `response.headers` does not.
+mod Response do
+  # The compiler shows the first sentence of this comment when the type is missing.
+  pub struct Response(
+    # The type of the value, as in Response(Item), or :ok for no body; a middleware or a test has a Response.Raw.
+    gives
+  ) do
+    hidden value: gives
+    # nil for the one of the annotation.
+    status: Int? = nil
+    hidden headers: [{String, String}] = []
+    hidden unsigned: [SetCookie] = []
+    # Set by a cookie that no browser would accept. The client gets a 500.
+    broken: Bool = false
+  end
+
+  # What goes out. `reason` is the name of the {:error, reason} of a route, and is never sent. `goes_on` when only
+  # the head is here and the rest follows; TestClient leaves it true for an answer that was cut.
+  pub struct Raw do
+    status: Int
+    hidden headers: [{String, String}] = []
+    hidden body: Binary
+    reason: String? = nil
+    goes_on: Bool = false
+    hidden unsigned: [SetCookie] = []
+    file: {String, String}? = nil
+    # The error found by Neko, until the program gives it a form. A list, so that a copy is only a pointer.
+    hidden problem: [Problem] = []
+  end
+
+  # What is given here wins over the annotation of the route.
+  pub fn of(value: t, status: Int? = nil, headers: [{String, String}] = []) :: Response(t) when t: Answer do
+    %Response{value: value, status: status, headers: headers}
+  end
+
+  pub fn raw(response: Response(t), usual: Int = 200) :: Raw when t: Answer do
+    let given = Answer.given(response.value)
+
+    if (given == nil or response.broken) do
+      Problem.internal()
+    else
+      let kind = Answer.kind(t)
+      let own = response.status
+      let found = given.headers ++ typed(kind.content, given.headers ++ response.headers)
+
+      %Raw{
+        status: if (own == nil), do: usual_status(kind, usual), else: own,
+        headers: Headers.absent(found, response.headers) ++ response.headers,
+        body: case given.body do
+          {:octets, octets} -> octets
+          _ -> Binary.new(0)
+        end,
+        unsigned: response.unsigned,
+        file: case given.body do
+          {:file, folder, path} -> {folder, path}
+          _ -> nil
+        end
+      }
+    end
+  end
+
+  pub fn usual_status(kind: Kind, written: Int) :: Int do
+    let own = kind.status
+
+    if (own != nil and written == 200), do: own, else: written
+  end
+
+  fn typed(content: String?, headers: [{String, String}]) :: [{String, String}] do
+    if (content == nil or content == "*/*" or Headers.has?(headers, "content-type")) do
+      []
+    else
+      [{"content-type", content}]
+    end
+  end
+
+  pub fn with_header(sink response: r, name: String, value: String) :: r when r: Headed do
+    Headed.adding(response, [{name, value}])
+  end
+
+  # Secure by default: HTTPS only, this host only, all paths, hidden from scripts, and not sent with posts from
+  # other sites. Each option relaxes one of these. Without `max_age_s` it lasts until the browser closes. An invalid
+  # cookie gives a 500, and the log says why without its value.
+  pub fn with_cookie(
+    sink response: r,
+    const name: String,
+    value: String,
+    max_age_s: Int? = nil,
+    same_site: SetCookie.SameSite = :lax,
+    script_may_read: Bool = false,
+    path: String? = nil,
+    domain: String? = nil
+  ) :: r when r: Headed do
+    let cookie = %SetCookie{
+      name: name,
+      value: value,
+      max_age_s: max_age_s,
+      same_site: same_site,
+      script_may_read: script_may_read,
+      path: path,
+      domain: domain
+    }
+
+    with_written(response, cookie)
+  end
+
+  pub fn with_written(sink response: r, cookie: SetCookie) :: r when r: Headed do
+    case SetCookie.text(cookie) do
+      {:ok, text} -> with_header(response, "set-cookie", text)
+      {:error, why} -> unsendable(response, why)
+    end
+  end
+
+  pub fn unsendable(sink response: r, why: String) :: r when r: Headed do
+    Log.error("a cookie was not sent: #{why}")
+    Headed.broken(response)
+  end
+
+  # A signed JSON cookie. The client can read it but not change it. It cannot be revoked before `max_age_s`, one day
+  # by default.
+  pub fn with_signed_cookie(
+    sink response: r,
+    const name: String,
+    value: t,
+    max_age_s: Int = 86400,
+    same_site: SetCookie.SameSite = :lax
+  ) :: r when r: Headed, t: Encode do
+    case CookieKeys.unsigned(value, max_age_s) do
+      {:ok, unsigned} ->
+        Headed.signing(response, %SetCookie{name: name, value: unsigned, max_age_s: max_age_s, same_site: same_site})
+
+      {:error, why} -> unsendable(response, "#{name}: #{why}")
+    end
+  end
+
+  # `path` and `domain` must match the ones it was set with.
+  pub fn without_cookie(
+    sink response: r,
+    const name: String,
+    path: String? = nil,
+    domain: String? = nil
+  ) :: r when r: Headed do
+    with_cookie(response, name, "", max_age_s: 0, path: path, domain: domain)
+  end
+
+  # RFC 9110, 15 and 15.3.6: a final status is from 200 up, and a 205 has no content.
+  pub fn sendable(sink response: Raw) :: Raw do
+    cond do
+      response.status == 101 and response.goes_on -> response
+
+      response.status < 200 or response.status > 599 ->
+        Log.error("the status #{response.status} is not from 200 to 599")
+        Problem.internal()
+
+      response.status == 205 -> %Raw{response | body: Binary.new(0)}
+
+      true -> response
+    end
+  end
+
+  pub fn has_header?(response: Raw, name: String) :: Bool, do: Headers.has?(response.headers, name)
+
+  pub fn body_text(response: Raw) :: String do
+    case Binary.to_string(response.body) do
+      nil -> ""
+      text -> text
+    end
+  end
+end
+
+protocol Headed do
+  fn adding(response: self, headers: [{String, String}]) :: self
+
+  fn signing(response: self, cookie: SetCookie) :: self
+
+  fn broken(response: self) :: self
+end
+
+impl Headed, for: Response(t) do
+  fn adding(response, headers), do: %Response{response | headers: response.headers ++ headers}
+
+  fn signing(response, cookie), do: %Response{response | unsigned: response.unsigned ++ [cookie]}
+
+  fn broken(response), do: %Response{response | broken: true}
+end
+
+impl Headed, for: Response.Raw do
+  fn adding(response, headers), do: %Response.Raw{response | headers: response.headers ++ headers}
+
+  fn signing(response, cookie), do: %Response.Raw{response | unsigned: response.unsigned ++ [cookie]}
+
+  fn broken(response), do: Problem.internal()
+end

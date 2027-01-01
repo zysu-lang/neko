@@ -1,0 +1,48 @@
+from neko.serving import { Fixed }
+from neko.tracing import { Tracing }
+
+mod Watch do
+  pub struct
+    bodies: Bodies.When? = nil,
+    headers: [String] = [],
+    hidden key: String = "",
+    body_bytes: Int = 8192,
+    unmarked: :shown | :hidden = :shown,
+    id_header: String? = nil
+
+  # Bodies follow the settings of Otel. Only the tracer of a test has none.
+  pub fn guarded(watch: Watch, teller: Tracing.Teller) :: Watch do
+    case teller.receiver.lines do
+      [one | _] when watch.key == "" ->
+        let strict: :shown | :hidden = if (one.guard.strict), do: :hidden, else: :shown
+
+        %Watch{watch | key: copy one.guard.key, unmarked: strict}
+
+      _ -> watch
+    end
+  end
+
+  pub fn fault(watch: Watch, teller: Tracing.Teller) :: String? do
+    let banned = List.filter(watch.headers, fn one -> Naming.guessed(one) == :secret end)
+    let named = watch.id_header
+    let wrong = if (named == nil), do: [], else: Fixed.header_faults([{named, "a"}])
+
+    let guards = List.map(teller.receiver.lines, fn one -> one.guard end)
+    let another = List.any?(guards, fn one ->
+      one.key != "" and ((watch.key != "" and watch.key != one.key) or (watch.unmarked == :hidden and not one.strict))
+    end)
+
+    cond do
+      another ->
+        "watch: key: and unmarked: are for the events of the log too, so write them in the settings of Otel, and only there"
+
+      banned != [] -> "watch: headers: #{String.join(banned, ", ")} may let somebody in, and is never shown"
+
+      watch.body_bytes < 1 -> "watch: body_bytes: is 1 or more"
+
+      wrong != [] -> "watch: id_header: #{String.join(wrong, ", ")}"
+
+      true -> nil
+    end
+  end
+end

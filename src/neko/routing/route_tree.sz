@@ -1,0 +1,148 @@
+# Routes by the pieces of their paths. A fixed piece goes first, then a name, then the rest. Where some route has a
+# verb after a name, a last piece with a `:` is always a name and a verb.
+mod RouteTree do
+  # A route is large, and each copy counts all its parts. In a list of one a copy is only a pointer.
+  pub struct Entry do
+    method: String
+    path: RoutePath
+    held: [Route]
+  end
+
+  pub type Taken = {[Route], [{String, String}]}
+
+  pub struct
+    fixed: %{String => RouteTree},
+    one: RouteTree? = nil,
+    verbs: %{String => [Entry]},
+    rest: [Entry] = [],
+    entries: [Entry] = []
+
+  pub fn new() :: RouteTree, do: %RouteTree{fixed: Map.new(), verbs: Map.new()}
+
+  pub fn add(tree: RouteTree, path: RoutePath, route: Route) :: Result(RouteTree, Route) do
+    add(tree, path.pieces, %Entry{method: route.method, path: path, held: [route]})
+  end
+
+  fn add(tree: RouteTree, pieces: [RoutePath.Piece], entry: Entry) :: Result(RouteTree, Route) do
+    case pieces do
+      [] ->
+        with {:ok, entries} <- joined(tree.entries, entry) do
+          {:ok, %RouteTree{tree | entries: entries}}
+        end
+
+      [{:rest, _} | _] ->
+        with {:ok, entries} <- joined(tree.rest, entry) do
+          {:ok, %RouteTree{tree | rest: entries}}
+        end
+
+      [{:verb, _, verb} | _] ->
+        with {:ok, entries} <- joined(of_verb(tree, verb), entry) do
+          {:ok, %RouteTree{tree | verbs: Map.put(Map.copy(tree.verbs), verb, entries)}}
+        end
+
+      [{:one, _} | others] ->
+        with {:ok, branch} <- add(branch(tree.one), others, entry) do
+          {:ok, %RouteTree{tree | one: branch}}
+        end
+
+      [{:fixed, text} | others] ->
+        with {:ok, branch} <- add(branch(Map.get(tree.fixed, text)), others, entry) do
+          {:ok, %RouteTree{tree | fixed: Map.put(Map.copy(tree.fixed), text, branch)}}
+        end
+    end
+  end
+
+  fn branch(found: RouteTree?) :: RouteTree do
+    case found do
+      nil -> new()
+      tree -> tree
+    end
+  end
+
+  fn joined(entries: [Entry], entry: Entry) :: Result([Entry], Route) do
+    case List.find(entries, fn other -> other.method == entry.method end) do
+      %Entry{held: [first | _]} -> {:error, first}
+      _ -> {:ok, [entry | entries]}
+    end
+  end
+
+  fn of_verb(tree: RouteTree, verb: String) :: [Entry], do: Map.get_or(tree.verbs, verb, [])
+
+  # A more specific piece wins only if it has the method.
+  pub fn found(tree: RouteTree, method: String, asked: Asked) :: Taken?, do: found(tree, method, asked.pieces, asked)
+
+  fn found(tree: RouteTree, method: String, left: [String], asked: Asked) :: Taken? do
+    case left do
+      [] ->
+        taken(tree.entries, method, asked.pieces)
+
+      [piece | others] ->
+        let fixed = found_under(Map.get(tree.fixed, piece), method, others, asked)
+        let one = cond do
+          fixed != nil -> fixed
+          verbed?(tree, others, asked) -> taken(with_verb(tree, asked), method, asked.before)
+          true -> found_under(tree.one, method, others, asked)
+        end
+
+        if (one == nil and List.all?(left, &plain?/1)), do: taken(tree.rest, method, asked.pieces), else: one
+    end
+  end
+
+  fn found_under(branch: RouteTree?, method: String, left: [String], asked: Asked) :: Taken? do
+    case branch do
+      nil -> nil
+      tree -> found(tree, method, left, asked)
+    end
+  end
+
+  fn verbed?(tree: RouteTree, others: [String], asked: Asked) :: Bool do
+    others == [] and asked.verb != nil and Map.size(tree.verbs) > 0
+  end
+
+  fn with_verb(tree: RouteTree, asked: Asked) :: [Entry] do
+    let verb = asked.verb
+
+    if (verb == nil or List.last(asked.before) == ""), do: [], else: of_verb(tree, verb)
+  end
+
+  fn taken(entries: [Entry], method: String, given: [String]) :: Taken? do
+    case entries do
+      [] -> nil
+      [entry | _] when entry.method == method -> {entry.held, RoutePath.bound(entry.path, given)}
+      [_ | others] -> taken(others, method, given)
+    end
+  end
+
+  pub fn methods(tree: RouteTree, asked: Asked) :: [String] do
+    List.uniq(List.map(matching(tree, asked.pieces, asked), fn entry -> entry.method end))
+  end
+
+  fn matching(tree: RouteTree, left: [String], asked: Asked) :: [Entry] do
+    case left do
+      [] ->
+        tree.entries
+
+      [piece | others] ->
+        let named = if (verbed?(tree, others, asked)), do: with_verb(tree, asked), else: under(tree.one, others, asked)
+
+        under(Map.get(tree.fixed, piece), others, asked) ++ named ++ whole(tree.rest, left)
+    end
+  end
+
+  fn under(branch: RouteTree?, left: [String], asked: Asked) :: [Entry] do
+    case branch do
+      nil -> []
+      tree -> matching(tree, left, asked)
+    end
+  end
+
+  # It may become a file name, so no step up and no encoded separator.
+  fn whole(entries: [Entry], given: [String]) :: [Entry] do
+    if (List.all?(given, &plain?/1)), do: entries, else: []
+  end
+
+  fn plain?(piece: String) :: Bool do
+    piece != "" and piece != "." and piece != ".." and not String.contains?(piece, "/") and
+      not String.contains?(piece, "\\")
+  end
+end

@@ -1,0 +1,95 @@
+from neko import { Neko }
+from otel import { Guard }
+from std.io import { Log }
+from std.text import { Json }
+from neko.schemas import { Book, Shape }
+from std.compile.annotations import { FieldInfo, TypeName }
+from std.compile.annotations.TypeShape import { FieldShape }
+
+# Whether the log may show a field. `hidden` and `@seen` decide; without them the name does, so a forgotten secret
+# stays hidden and is reported when the app opens.
+mod Naming do
+  pub type Class = Guard.Class
+
+  # The `@seen` marks by full name of the record.
+  pub type Sights = %{String => [{String, Class}]}
+
+  pub fn sights(shapes: [Shape]) :: Sights do
+    Map.from_pairs(List.flat_map(shapes, fn shape ->
+      List.flat_map(shape.sights, fn part ->
+        case part do
+          {:struct, info, _, _, fields} -> [{info.full, List.flat_map(fields, fn one -> sight(one) end)}]
+          _ -> []
+        end
+      end)
+    end))
+  end
+
+  fn sight(field: FieldShape(Log.Seen)) :: [{String, Class}] do
+    let {:field, info, note} = field
+
+    case note.how do
+      :shown -> [{info.name, :shown}]
+      :personal -> [{info.name, :personal}]
+      :secret -> [{info.name, :secret}]
+      :unsaid -> []
+    end
+  end
+
+  pub fn said(sights: Sights, full: String, field: FieldInfo) :: Class? do
+    let own = List.flat_map(Map.get_or(sights, full, []), fn one ->
+      let {name, class} = one
+
+      if (name == field.name), do: [class], else: []
+    end)
+
+    cond do
+      field.hidden or List.member?(own, :secret) -> :secret
+      List.member?(own, :personal) -> :personal
+      List.member?(own, :shown) -> :shown
+      true -> nil
+    end
+  end
+
+  pub fn guessed(name: String) :: Class, do: Guard.guessed(name)
+
+  # Unmarked texts with an ordinary name. A text limited to fixed words is not free text.
+  pub fn texts(parts: [Book.Part], sights: Sights) :: [String] do
+    found(parts, sights, fn name, holds, rule -> guessed(name) == :shown and rule.one_of == [] and text?(holds) end)
+  end
+
+  fn text?(holds: TypeName) :: Bool do
+    case holds do
+      {:simple, "String"} -> true
+      {:optional, inner} -> text?(inner)
+      {:list, inner} -> text?(inner)
+      {:map, inner} -> text?(inner)
+      {:tuple, items} -> List.any?(items, fn one -> text?(one) end)
+      _ -> false
+    end
+  end
+
+  pub fn unmarked(parts: [Book.Part], sights: Sights) :: [String] do
+    found(parts, sights, fn name, _, _ -> guessed(name) != :shown end)
+  end
+
+  fn found(parts: [Book.Part], sights: Sights, wanted: (String, TypeName, Neko.FieldRule) -> Bool) :: [String] do
+    List.uniq(List.flat_map(parts, fn part ->
+      case part do
+        {{:struct, info, _, note, fields}, {:struct, _, _, _, ruled}} ->
+          List.flat_map(List.zip(fields, ruled), fn pair ->
+            let {{:field, field, own}, {:field, _, rule}} = pair
+            let name = Json.wire_name(note, field, own)
+
+            if (own.skip or said(sights, info.full, field) != nil or not wanted(name, field.holds, rule)) do
+              []
+            else
+              ["#{name} of #{info.name}"]
+            end
+          end)
+
+        _ -> []
+      end
+    end))
+  end
+end

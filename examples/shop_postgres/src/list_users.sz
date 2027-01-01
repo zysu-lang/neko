@@ -1,0 +1,8 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+
+mod ListUsers do
+  @Zypg.query("select id, name from users order by case when :last_first then -id else id end")
+  pub struct last_first: Bool
+  derive Encode
+end

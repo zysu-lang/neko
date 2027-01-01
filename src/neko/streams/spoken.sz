@@ -1,0 +1,39 @@
+from neko import { Socket }
+from neko.schemas import { Shape }
+from neko.parameters import { Reader }
+from std.codec import { Decode, Encode }
+
+# What a page may say: JSON, octets, or a Socket.Raw for both. An error is a close code and its reason.
+protocol Spoken do
+  fn of_text(type self, text: String) :: Result(self, {Int, String})
+
+  fn of_octets(type self, octets: Binary) :: Result(self, {Int, String})
+
+  fn shape(type self) :: Shape
+end
+
+impl Spoken, for: t when t: Decode, t: Encode do
+  fn of_text(type self, text) do
+    case Reader.said(text, t) do
+      {:ok, value} -> {:ok, value}
+      {:error, why} -> {:error, {1007, why}}
+    end
+  end
+
+  fn of_octets(type self, octets) do
+    case Reader.octets(octets, t) do
+      {:ok, value} -> {:ok, value}
+      {:error, _} -> {:error, {1003, "send JSON as a text"}}
+    end
+  end
+
+  fn shape(type self), do: Shape.of(t)
+end
+
+impl Spoken, for: Socket.Raw do
+  fn of_text(type self, text), do: {:ok, %Socket.Raw{octets: Binary.from_string(copy text), text: true}}
+
+  fn of_octets(type self, octets), do: {:ok, %Socket.Raw{octets: copy octets, text: false}}
+
+  fn shape(type self), do: Shape.octets()
+end

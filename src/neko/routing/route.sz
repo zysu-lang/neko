@@ -1,0 +1,356 @@
+from neko.files import { Folder }
+from neko.schemas import { Shape }
+from neko.serving import { Fixed }
+from neko.bodies import { FileRule }
+from neko.parameters import { Seen }
+from neko.security import { Hidden, SetCookie }
+from std.compile.annotations import { EntryTypes, FnInfo }
+from neko import { Limiter, Middleware, Request, Response, Side }
+
+mod Route do
+  # :events, :socket and {:stream, type} go on after the head. {:folder, path} has no function.
+  pub type Kind = :whole | :events | {:stream, String} | :socket | {:folder, String}
+
+  pub struct
+    method: String,
+    kind: Kind = :whole,
+    path: String,
+    info: FnInfo,
+    run: (Request) -> Response.Raw,
+    status: Int = 200,
+    seen: [Seen] = [],
+    gives: Shape? = nil,
+    refusals: [Refusal] = [],
+    tag: String = "",
+    middlewares: [Middleware] = [],
+    limiters: [Limiter] = [],
+    compress: Bool? = nil,
+    etag: Bool? = nil,
+    headers: [{String, String}] = [],
+    cached: [{String, String}] = [],
+    cache_s: Int? = nil,
+    cache_public: Bool = false,
+    wrong: [String] = [],
+    recorded: Bool = true,
+    quiet_ms: Int? = nil,
+    side: [Side] = []
+
+  pub fn of(info: FnInfo, method: String, path: String, run: (Request) -> Response.Raw) :: Route do
+    %Route{method: method, path: path, info: info, run: run}
+  end
+
+  pub fn typed(route: Route, types: EntryTypes(Seen, Shape, Refusal)) :: Route do
+    let gives = case List.find(types.reads, fn one -> one.place == "channel" or one.place == "connection" end) do
+      nil -> types.gives
+      one -> if (one.news == nil), do: one.shape, else: one.news
+    end
+
+    %Route{route | seen: types.reads, gives: gives, refusals: types.stops ++ unsaid(types.reads)}
+  end
+
+  pub fn reads(route: Route) :: [Seen] do
+    let own = ["channel", "output", "connection", "client", "span", "request"]
+
+    List.filter(route.seen, fn one -> not List.member?(own, one.place) end) ++ unread_pieces(route)
+  end
+
+  fn whole?(route: Route) :: Bool, do: List.any?(route.info.params, fn one -> one.source == "request" end)
+
+  # Pieces of the path that no parameter reads. OpenAPI needs them all.
+  fn unread_pieces(route: Route) :: [Seen] do
+    case RoutePath.parse(route.path) do
+      {:ok, path} ->
+        let named = if (whole?(route)), do: unread(route, path), else: []
+
+        List.map(named, fn name -> piece(name, "") end) ++
+          List.map(RoutePath.ignored(path), fn name -> piece(name, "Anything: it does not matter here.") end)
+
+      _ -> []
+    end
+  end
+
+  fn piece(name: String, doc: String) :: Seen do
+    %Seen{name: name, place: "path", required: true, shape: Shape.of(String), doc: doc}
+  end
+
+  fn unread(route: Route, path: RoutePath) :: [String] do
+    let read = taking(route, "path")
+
+    List.filter(RoutePath.names(path), fn name -> not List.member?(read, name) end)
+  end
+
+  pub fn hears(route: Route) :: [Seen] do
+    reads(route) ++ List.filter(route.seen, fn one -> one.place == "connection" end)
+  end
+
+  pub fn content_type(route: Route) :: String do
+    case route.kind do
+      {:stream, written} -> written
+      :events -> "text/event-stream"
+      _ -> "application/json"
+    end
+  end
+
+  fn unsaid(reads: [Seen]) :: [Refusal] do
+    let needed = List.any?(reads, fn one -> one.place == "credential" and one.required end)
+
+    if (needed), do: [%Refusal{answers: [%Refusal.Answer{name: "unauthorized", status: 401}]}], else: []
+  end
+
+  # A wrong prefix is kept, and told before the port opens.
+  pub fn under(route: Route, prefix: String, tag: String) :: Route do
+    let wrong = prefix_wrong(prefix)
+
+    %Route{
+      route | path: joined(prefix, route.path),
+      tag: if (route.tag == ""), do: tag, else: route.tag,
+      wrong: wrong ++ route.wrong
+    }
+  end
+
+  pub fn around(route: Route, middlewares: [Middleware], limit: Limit) :: Route do
+    case limit do
+      :none ->
+        %Route{route | middlewares: middlewares ++ route.middlewares}
+
+      {:limit, limiter, counted} ->
+        %Route{route | middlewares: middlewares ++ [counted] ++ route.middlewares, limiters: [limiter | route.limiters]}
+
+      {:wrong, why} -> %Route{route | wrong: [why | route.wrong]}
+    end
+  end
+
+  pub fn prefix_wrong(prefix: String) :: [String] do
+    let good = prefix == "" or (String.starts_with?(prefix, "/") and not String.ends_with?(prefix, "/"))
+
+    if (good), do: [], else: ["the prefix #{prefix} has to start with / and not end with it"]
+  end
+
+  pub fn folder(route: Route) :: String? do
+    case route.kind do
+      {:folder, place} -> place
+      _ -> nil
+    end
+  end
+
+  pub fn folder_path(route: Route) :: String do
+    let prefix = String.slice(route.path, 0, String.byte_size(route.path) - String.byte_size("/*path"))
+
+    if (prefix == ""), do: "/", else: prefix
+  end
+
+  pub fn has_body?(route: Route) :: Bool, do: List.any?(route.info.params, fn one -> one.source == "body" end)
+
+  pub fn has_form?(route: Route) :: Bool do
+    List.any?(route.seen, fn one -> one.place == "form" or one.place == "file" end)
+  end
+
+  # Whether another site could send it from a page with the cookies of the visitor and no preflight.
+  pub fn guards_origin?(route: Route) :: Bool do
+    has_form?(route) or route.kind == :socket or (has_raw_body?(route) and route.method != "GET")
+  end
+
+  pub fn has_raw_body?(route: Route) :: Bool, do: List.any?(route.seen, fn one -> one.raw end)
+
+  # The last dependency that may refuse. They run in this order.
+  pub fn last_check(route: Route) :: String? do
+    let names = List.map(route.refusals, fn one -> one.owner end)
+
+    List.last(List.filter(names, fn name -> name != "" and name != owner(route) end))
+  end
+
+  pub fn answers(route: Route) :: [Refusal.Answer] do
+    List.uniq(List.flat_map(route.refusals, fn one -> one.answers end))
+  end
+
+  # "/" inside a router is the router itself.
+  fn joined(prefix: String, path: String) :: String do
+    if (path == "/" and prefix != ""), do: prefix, else: prefix <> path
+  end
+
+  pub fn show(route: Route) :: String, do: "#{route.method} #{route.path} of #{owner(route)}"
+
+  # Where the function and its path disagree.
+  pub fn faults(route: Route, path: RoutePath) :: [String] do
+    case folder(route) do
+      nil -> function_faults(route, path)
+      place -> told(route, Folder.faults(place) ++ Fixed.faults(route))
+    end
+  end
+
+  fn function_faults(route: Route, path: RoutePath) :: [String] do
+    let written = RoutePath.names(path)
+    let read = taking(route, "path")
+    let unread = if (whole?(route)), do: [], else: unread(route, path)
+    let unwritten = List.filter(read, fn name -> not List.member?(written, name) end)
+    let faults = List.map(unread, fn name ->
+      let mark = RoutePath.written(path, name)
+
+      "no parameter reads #{mark}; write @Neko.path #{name}: Type, or @Neko.request request: Request, which has every " <>
+        "name, or #{String.slice(mark, 0, 1)}_ in its place when it does not matter"
+    end) ++
+      List.map(unwritten, fn name -> not_there(name) end) ++ body_faults(route) ++ form_faults(route) ++
+        credential_faults(route) ++ cookie_faults(route) ++ channel_faults(route) ++ stream_faults(route) ++
+        socket_faults(route) ++ status_faults(route) ++ hidden_faults(route) ++ Fixed.faults(route)
+
+    told(route, faults)
+  end
+
+  fn not_there(name: String) :: String do
+    if (name == "_") do
+      "@Neko.path _ has nothing to read, for :_ is a piece that does not matter; give both a name, such as id"
+    else
+      "@Neko.path #{name} is not in the path"
+    end
+  end
+
+  # With a wrong prefix nothing else about the path means anything.
+  pub fn prefix_faults(route: Route) :: [String], do: told(route, route.wrong)
+
+  fn told(route: Route, faults: [String]) :: [String] do
+    let start = if (folder(route) == nil), do: "#{owner(route)}: #{route.method} #{route.path}: ", else: "folders: "
+
+    List.map(faults, fn fault -> start <> fault end)
+  end
+
+  fn body_faults(route: Route) :: [String] do
+    let wrong = List.flat_map(route.seen, fn one -> one.wrong end)
+
+    wrong ++ case taking(route, "body") do
+      [] -> []
+      [_, _ | _] -> ["only one parameter can be the @Neko.body"]
+      [name] -> if (route.method == "GET" and not has_raw_body?(route)), do: ["a GET has no body for #{name}"], else: []
+    end
+  end
+
+  fn form_faults(route: Route) :: [String] do
+    let texts = taking(route, "form")
+    let files = taking(route, "file")
+    let both = List.filter(texts, fn name -> List.member?(files, name) end)
+    let rules = List.flat_map(route.seen, fn one ->
+      case one.file do
+        nil -> []
+        rule -> FileRule.faults(rule, one.name)
+      end
+    end)
+
+    cond do
+      not has_form?(route) -> []
+      route.method == "GET" -> ["a GET has no body for a form"]
+      taking(route, "body") != [] -> ["a request is JSON or a form; keep @Neko.body, or @Neko.form and @Neko.file"]
+      true -> List.map(both, fn name -> "#{name} is a text and a file; give one of them another name" end) ++ rules
+    end
+  end
+
+  # Only the route function may have the page address: values of a request close before the first event.
+  fn channel_faults(route: Route) :: [String] do
+    let missing = "no parameter is the page; write @Neko.channel page: Pid(Type)"
+
+    opening_faults(route, "channel", if (route.kind == :events), do: missing, else: nil, "events")
+  end
+
+  fn stream_faults(route: Route) :: [String] do
+    let missing = "no parameter writes the answer; write @Neko.output out: Output"
+
+    case route.kind do
+      {:stream, kind} ->
+        let good = case String.split_once(kind, "/") do
+          {first, rest} -> first != "" and rest != ""
+          nil -> false
+        end
+        let wrong = if (good), do: [], else: ["\"#{kind}\" is not a type of content; write one as \"text/csv\""]
+
+        opening_faults(route, "output", missing, "stream") ++ wrong
+
+      _ -> opening_faults(route, "output", nil, "stream")
+    end
+  end
+
+  # The function runs after the socket opened, so it has no status to refuse with.
+  fn socket_faults(route: Route) :: [String] do
+    let missing = "no parameter is who talks; write @Neko.connection(as: :socket) socket: Socket(Asked, News), " <>
+      "with what the page says and what the server says"
+    let refuses = List.any?(route.refusals, fn one -> one.owner == owner(route) end)
+
+    if (route.kind != :socket) do
+      opening_faults(route, "connection", nil, "socket")
+    else
+      let late = "a socket is open when its function runs, and it cannot refuse; let a @Neko.depends do it"
+
+      opening_faults(route, "connection", missing, "socket") ++ if (refuses), do: [late], else: []
+    end
+  end
+
+  fn opening_faults(route: Route, place: String, missing: String?, annotation: String) :: [String] do
+    let own = List.length(List.filter(route.info.params, fn one -> one.source == place end))
+    let all = List.length(List.filter(route.seen, fn one -> one.place == place end))
+
+    cond do
+      missing == nil ->
+        if (all == 0), do: [], else: ["only a function with @Neko.#{annotation} may have a @Neko.#{place}"]
+
+      own == 0 -> [missing]
+
+      all > 1 -> ["only one parameter can be the @Neko.#{place}, and it is of the function itself"]
+
+      true -> []
+    end
+  end
+
+  # A 401 must name a scheme, so `authorization` needs one.
+  fn credential_faults(route: Route) :: [String] do
+    let found = List.filter(route.seen, fn one -> one.place == "credential" end)
+
+    List.uniq(List.flat_map(found, fn one ->
+      case {String.lower(one.name) == "authorization", one.scheme} do
+        {true, nil} -> ["authorization needs its scheme; write @Neko.credential(scheme: :bearer) or (scheme: :basic)"]
+        {false, scheme} when scheme != nil -> ["a scheme is only of authorization, and not of #{one.name}"]
+        _ -> []
+      end
+    end))
+  end
+
+  # No browser sends a cookie with such a name.
+  fn cookie_faults(route: Route) :: [String] do
+    List.flat_map(taking(route, "cookie"), fn name ->
+      case SetCookie.name_fault(name) do
+        nil -> []
+        why -> [why]
+      end
+    end)
+  end
+
+  fn status_faults(route: Route) :: [String] do
+    let good = route.status >= 200 and route.status <= 599
+    let own = if (good), do: [], else: ["status: #{route.status} is not from 200 to 599"]
+
+    own ++ List.flat_map(answers(route), fn answer ->
+      case answer.status do
+        0 -> ["the answer of :#{answer.name} has no status; write one, as in Response.of(value, status: 409)"]
+
+        status when status != nil and not Reason.error?(status) ->
+          ["the status #{status} of :#{answer.name} is not from 400 to 599"]
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn hidden_faults(route: Route) :: [String] do
+    let bodies = List.flat_map(route.refusals, fn one -> if (one.body == nil), do: [], else: [one.body] end)
+    let given = if (route.gives == nil), do: bodies, else: [route.gives | bodies]
+    let shown = List.uniq(List.flat_map(given, fn shape -> Hidden.written(shape) end))
+
+    List.map(shown, fn field -> "the answer would show #{field}, which is hidden; give a type without it" end)
+  end
+
+  pub fn owner(route: Route) :: String do
+    if (folder(route) == nil), do: "#{route.info.module}.#{route.info.name}", else: route.info.name
+  end
+
+  fn taking(route: Route, place: String) :: [String] do
+    let found = List.filter(route.seen, fn one -> one.place == place end)
+
+    List.uniq(List.map(found, fn one -> one.name end))
+  end
+end

@@ -1,0 +1,15 @@
+from std.os import { Clock }
+from neko import { Request, Response }
+
+mod RequestLog do
+  # One line for each answer, without headers or the query.
+  pub fn timed(request: Request, next: (Request) -> Response.Raw) :: Response.Raw do
+    let started = Clock.monotonic_ns()
+    let response = next(request)
+    let spent = (Clock.monotonic_ns() - started) / 1000
+    let reason = if (response.reason == nil), do: "", else: " #{response.reason}"
+
+    print("#{request.method} #{request.path} #{response.status}#{reason} #{spent} us")
+    response
+  end
+end

@@ -1,0 +1,58 @@
+# The name of an {:error, reason}: :sold and {:sold, 3} are both "sold". The value may be a secret, and is never
+# shown.
+mod Reason do
+  pub type Common = :unauthorized | :forbidden | :not_found | :conflict | :gone | :too_many
+
+  # A text is "unnamed", because it may hold anything.
+  pub fn name(reason: e) :: String do
+    let written = "#{[reason]}"
+    let inside = String.slice(written, 1, String.byte_size(written) - 2)
+
+    if (named?(inside)), do: leading(inside), else: "unnamed"
+  end
+
+  # For the log. A plain text is kept, and the value beside a name is not.
+  pub fn told(reason: e) :: String do
+    let written = "#{[reason]}"
+
+    if (String.starts_with?(written, "[\"")) do
+      String.slice(written, 2, String.byte_size(written) - 4)
+    else
+      name(reason)
+    end
+  end
+
+  fn named?(written: String) :: Bool, do: String.starts_with?(written, ":") or String.starts_with?(written, "{:")
+
+  pub fn status(name: String) :: Int? do
+    case name do
+      "unauthorized" -> 401
+      "forbidden" -> 403
+      "not_found" -> 404
+      "conflict" -> 409
+      "gone" -> 410
+      "too_many" -> 429
+      _ -> nil
+    end
+  end
+
+  pub fn outside(status: Int, name: String) :: String do
+    cond do
+      status == 503 -> "unavailable"
+      status >= 500 -> "internal"
+      true -> name
+    end
+  end
+
+  pub fn error?(status: Int) :: Bool, do: status >= 400 and status <= 599
+
+  fn leading(text: String) :: String do
+    let bare = String.replace(String.replace(text, "{", ""), "}", "")
+    let first = case String.split_once(bare, ",") do
+      nil -> bare
+      {name, _} -> name
+    end
+
+    if (String.starts_with?(first, ":")), do: String.slice(first, 1, String.byte_size(first) - 1), else: first
+  end
+end

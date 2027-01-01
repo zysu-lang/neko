@@ -1,0 +1,23 @@
+from neko import { Neko }
+from zypg import { Zypg }
+from std.crypto import { Secret }
+
+mod Session do
+  pub struct user: User
+
+  # Who sends the request. A real shop keeps its tokens in a database.
+  @Neko.provides(once: :request)
+  pub fn current(
+    # In this shop it is: token-of-ana
+    @Neko.credential(scheme: :bearer) token: String,
+    @Neko.depends(Database.traced) db: Zypg
+  ) :: {:ok, Session} | {:error, :unauthorized} do
+    if (Secret.same?(token, "token-of-ana")) do
+      let user = Database.done(Zypg.query_optional(db, User, %FindUser{id: 7}))
+
+      if (user == nil), do: {:error, :unauthorized}, else: {:ok, %Session{user: user}}
+    else
+      {:error, :unauthorized}
+    end
+  end
+end

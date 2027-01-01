@@ -1,0 +1,19 @@
+from std.net.http import { Answer, Given, Kind }
+
+# Octets of a type known only at run time. As @Neko.body it takes any body as it came; `content` is "" when no type
+# was given.
+mod Media do
+  pub struct
+    content: String,
+    octets: Binary
+end
+
+impl Answer, for: Media do
+  fn kind(type self), do: %Kind{content: "*/*"}
+
+  fn given(value) do
+    let headers = if (value.content == ""), do: [], else: [{"content-type", value.content}]
+
+    %Given{body: {:octets, value.octets}, headers: headers}
+  end
+end

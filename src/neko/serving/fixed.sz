@@ -1,0 +1,161 @@
+from neko.routing import { Route }
+from neko.parameters import { Seen }
+from neko import { Headers, Response }
+from neko.security import { SetCookie }
+
+# The headers set by annotations. They are checked before the port opens, and never replace what a function writes.
+mod Fixed do
+  fn most_seconds() :: Int, do: 31536000
+
+  pub fn under(route: Route, headers: [Headers.Header]) :: Route do
+    %Route{route | headers: route.headers ++ Headers.absent(headers, route.headers)}
+  end
+
+  pub fn ready(route: Route) :: Route do
+    case route.cache_s do
+      nil ->
+        route
+
+      0 ->
+        %Route{route | cached: [{"cache-control", "no-store"}]}
+
+      seconds ->
+        let who = if (route.cache_public), do: "public", else: "private"
+        let reads = List.uniq(List.flat_map(route.seen, fn one -> header(one) end))
+        let vary = if (reads == []), do: [], else: [{"vary", String.join(reads, ", ")}]
+
+        %Route{route | cached: [{"cache-control", "#{who}, max-age=#{seconds}"} | vary]}
+    end
+  end
+
+  fn header(seen: Seen) :: [String] do
+    case seen.place do
+      "cookie" -> ["cookie"]
+      "header" -> [String.lower(seen.name)]
+      "credential" -> [String.lower(seen.name)]
+      _ -> []
+    end
+  end
+
+  # Errors are never cached.
+  pub fn given(sink response: Response.Raw, route: Route) :: Response.Raw do
+    let good = route.cached != [] and response.status >= 200 and response.status < 300 and
+      not Response.has_header?(response, "cache-control")
+    let kept = if (good), do: %Response.Raw{response | headers: response.headers ++ route.cached}, else: response
+
+    added(kept, route.headers)
+  end
+
+  pub fn added(sink response: Response.Raw, headers: [Headers.Header]) :: Response.Raw do
+    %Response.Raw{response | headers: response.headers ++ Headers.absent(headers, response.headers)}
+  end
+
+  # A shared cache would give the cookie of one person to another (RFC 9111, 7.3).
+  pub fn own(sink response: Response.Raw) :: Response.Raw do
+    if (Response.has_header?(response, "set-cookie")) do
+      %Response.Raw{response | headers: List.map(response.headers, fn one ->
+        let {name, value} = one
+
+        if (String.lower(name) == "cache-control"), do: {name, String.replace(value, "public", "private")}, else: one
+      end)}
+    else
+      response
+    end
+  end
+
+  pub fn faults(route: Route) :: [String] do
+    let seconds = route.cache_s
+    let long = if (seconds != nil and (seconds < 0 or seconds > most_seconds())) do
+      ["cache_s: #{seconds} is not from 0 to #{most_seconds()}"]
+    else
+      []
+    end
+    let personal = List.find(route.seen, fn one -> personal?(one) end)
+    let open = cond do
+      not route.cache_public -> []
+      seconds == nil or seconds == 0 -> ["cache_public: needs a cache_s: of 1 or more"]
+      personal == nil -> []
+      true -> ["cache_public: would give the answer of one person to the others, for it reads the #{name(personal)}"]
+    end
+
+    long ++ open ++ header_faults(route.headers)
+  end
+
+  fn personal?(seen: Seen) :: Bool do
+    List.member?(["cookie", "credential", "client", "request"], seen.place) or
+      (seen.place == "header" and List.member?(["authorization", "cookie"], String.lower(seen.name)))
+  end
+
+  fn name(seen: Seen) :: String do
+    case seen.place do
+      "client" -> "address of the client"
+      "request" -> "whole request"
+      place -> "#{place} #{seen.name}"
+    end
+  end
+
+  pub fn header_faults(headers: [Headers.Header]) :: [String] do
+    let names = List.map(headers, fn one -> Headers.lower(one) end)
+    let twice = List.filter(List.uniq(names), fn name -> List.count(names, fn one -> one == name end) > 1 end)
+
+    List.flat_map(headers, fn one ->
+      let {name, value} = one
+
+      cond do
+        not SetCookie.token?(name) -> ["headers: \"#{name}\" is not a name for a header"]
+        not value?(value) -> ["headers: the value of #{name} has a line break, or another octet that no header has"]
+        true -> ours(name)
+      end
+    end) ++ List.map(twice, fn name -> "headers: #{name} is there twice" end)
+  end
+
+  fn ours(name: String) :: [String] do
+    let small = String.lower(name)
+    let other = cond do
+      small == "cache-control" or small == "expires" or small == "pragma" -> "write cache_s:"
+      small == "set-cookie" -> "write Response.with_cookie"
+      small == "strict-transport-security" -> "write hsts_days: of @Neko.app"
+      small == "etag" -> "write etag: true"
+      String.starts_with?(small, "access-control-") -> "write cors: of @Neko.app"
+      String.starts_with?(small, "sec-websocket-") or List.member?(written(), small) -> "Neko writes it"
+      true -> ""
+    end
+
+    if (other == ""), do: [], else: ["headers: #{name} is not for here; #{other}"]
+  end
+
+  fn written() :: [String] do
+    [
+      "allow",
+      "connection",
+      "content-encoding",
+      "content-length",
+      "content-range",
+      "content-type",
+      "date",
+      "keep-alive",
+      "last-modified",
+      "retry-after",
+      "trailer",
+      "transfer-encoding",
+      "upgrade",
+      "vary",
+      "www-authenticate"
+    ]
+  end
+
+  # std answers an empty 500 for a header that is not valid.
+  pub fn sendable?(header: Headers.Header) :: Bool do
+    let {name, value} = header
+
+    SetCookie.token?(name) and value?(value)
+  end
+
+  fn value?(text: String) :: Bool do
+    List.all?(List.range(0, String.byte_size(text)), fn at ->
+      let byte = String.byte_at(text, at)
+
+      byte == 9 or (byte >= 32 and byte != 127)
+    end)
+  end
+end

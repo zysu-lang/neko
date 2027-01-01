@@ -1,0 +1,9 @@
+from std.net import { Ip }
+
+protocol Addressed do
+  fn from_address(type self, address: Ip.Address) :: self
+end
+
+impl Addressed, for: Ip.Address do
+  pub fn from_address(type self, address), do: address
+end

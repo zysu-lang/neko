@@ -1,0 +1,97 @@
+from std.os import { GenServer }
+
+# Stands for a database: a process with the tables. One transaction is open at a time, and its writes are seen only
+# after the commit.
+mod Store do
+  pub type Failure = :no_transaction
+
+  pub struct
+    server: Pid(GenServer.Message(Message)),
+    inside: Bool = false
+
+  pub type Message =
+    | {:begin, Reply(:ok)}
+    | {:end, Bool, Reply(Result(:ok, Failure))}
+    | {:read, Bool, Reply(Tables)}
+    | {:write, Tables, Reply(:ok)}
+
+  # `draft` is what the open transaction sees. `waiting` has the first one first.
+  struct State do
+    tables: Tables
+    draft: Tables? = nil
+    waiting: [Reply(:ok)] = []
+  end
+
+  pub fn pool(tables: Tables) :: Store do
+    let server = %GenServer.Server{init: &started/1, handle: &handled/2, terminate: fn _, _ -> :ok end}
+
+    %Store{server: GenServer.start(server, tables)}
+  end
+
+  pub fn close(pool: Store) :: :ok, do: GenServer.stop(pool.server)
+
+  pub fn begin(pool: Store) :: Store do
+    let _begun: :ok = GenServer.request(pool.server, fn asker -> {:begin, asker} end, timeout: -1)
+
+    %Store{pool | inside: true}
+  end
+
+  pub fn commit(transaction: Store) :: :ok | {:error, String}, do: ended(transaction, true)
+
+  pub fn rollback(transaction: Store) :: :ok | {:error, String}, do: ended(transaction, false)
+
+  fn ended(transaction: Store, kept: Bool) :: :ok | {:error, String} do
+    let how: Result(:ok, Failure) = GenServer.request(transaction.server, fn asker -> {:end, kept, asker} end)
+
+    case how do
+      {:ok, _} -> :ok
+      {:error, why} -> {:error, "#{why}"}
+    end
+  end
+
+  pub fn read(store: Store) :: Tables do
+    GenServer.request(store.server, fn asker -> {:read, store.inside, asker} end)
+  end
+
+  pub fn write(transaction: Store, tables: Tables) :: :ok do
+    GenServer.request(transaction.server, fn asker -> {:write, tables, asker} end)
+  end
+
+  fn started(tables: Tables) :: GenServer.Init(State), do: {:ok, %State{tables: tables}}
+
+  fn handled(message: Message, state: State) :: GenServer.Step(State) do
+    case message do
+      {:begin, asker} ->
+        {:cont, next(%State{state | waiting: state.waiting ++ [asker]})}
+
+      {:end, kept, asker} ->
+        reply asker, if (state.draft == nil), do: {:error, :no_transaction}, else: {:ok, :ok}
+        {:cont, next(%State{state | tables: if (kept), do: seen(state, true), else: state.tables, draft: nil})}
+
+      {:read, inside, asker} ->
+        reply asker, seen(state, inside)
+        {:cont, state}
+
+      {:write, tables, asker} ->
+        reply asker, :ok
+        {:cont, %State{state | draft: tables}}
+    end
+  end
+
+  fn seen(state: State, inside: Bool) :: Tables do
+    case state.draft do
+      nil -> state.tables
+      draft -> if (inside), do: draft, else: state.tables
+    end
+  end
+
+  fn next(state: State) :: State do
+    case {state.draft, state.waiting} do
+      {nil, [asker | others]} ->
+        reply asker, :ok
+        %State{state | draft: state.tables, waiting: others}
+
+      _ -> state
+    end
+  end
+end

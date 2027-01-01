@@ -1,0 +1,14 @@
+from std.os import { Raised }
+from neko import { Response, Shaped }
+
+# Over the body size is a 413, and over the time a 503. `stop_ms` covers everything at shutdown.
+mod Limits do
+  pub struct
+    body_bytes: Int = 1048576,
+    run_ms: Int = 30000,
+    stop_ms: Int = 8000,
+    upload_folder: String = "/var/tmp",
+    on_exception: ((Raised.Reason, String) -> Response.Raw?)? = nil,
+    tells: Bool = false,
+    on_problem: Shaped.Own? = nil
+end

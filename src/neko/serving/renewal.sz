@@ -1,0 +1,80 @@
+from neko.routing import { Route }
+from std.os import { Mailbox, Task }
+from neko.files import { Folder, Place }
+from neko.security import { Certificate }
+from std.net.tls import { Tls, TlsConfig }
+
+# Reads the certificate files again while the server runs. Open connections keep the old one. A bad pair changes
+# nothing and is logged once, because the two files are not written together.
+mod Renewal do
+  pub fn beside(routes: [Route], certificate: Certificate, tls: TlsConfig, server: () -> t) :: t do
+    case certificate.every_s do
+      nil ->
+        server()
+
+      seconds ->
+        let try_again = fn used: String -> taken(routes, certificate, tls, used) end
+        let reader = Task.async(fn -> watching(try_again, seconds * 1000, Certificate.mark(certificate), "") end)
+        let served = server()
+
+        Task.shutdown(reader)
+        served
+    end
+  end
+
+  fn watching(try_again: (String) -> Result(String, String), ms: Int, used: String, told: String) :: Never do
+    let quiet: Mailbox(Bool) = Mailbox.open()
+    let _ = Mailbox.take(quiet, ms)
+
+    case try_again(used) do
+      {:ok, mark} ->
+        if (mark != used) do
+          Log.info("new connections get the new certificate")
+        end
+        watching(try_again, ms, mark, "")
+
+      {:error, why} ->
+        if (why != told) do
+          Log.warning("the certificate stays the one that it was: #{why}")
+        end
+        watching(try_again, ms, used, why)
+    end
+  end
+
+  fn taken(routes: [Route], first: Certificate, tls: TlsConfig, used: String) :: Result(String, String) do
+    with {:ok, found} <- Certificate.read(first.chain_place, first.key_place) do
+      let mark = Certificate.mark(found)
+
+      if (mark == used), do: {:ok, mark}, else: renewed(routes, tls, found, mark)
+    end
+  end
+
+  fn renewed(routes: [Route], tls: TlsConfig, found: Certificate, mark: String) :: Result(String, String) do
+    with {:ok, _} <- hidden(routes, found) do
+      case Tls.renew_certificate(tls, found.chain, found.key) do
+        {:ok, _} -> {:ok, mark}
+        {:error, :bad_pem} -> {:error, "#{found.chain_place} has no certificate"}
+        {:error, :bad_key} -> {:error, "the key is not the one of the certificate"}
+        {:error, {:certificate, :expired}} -> {:error, "#{found.chain_place} is over"}
+        {:error, {:certificate, :not_yet_valid}} -> {:error, "#{found.chain_place} did not begin"}
+        {:error, why} -> {:error, "#{why}"}
+      end
+    end
+  end
+
+  # No folder of the app may serve the key.
+  pub fn hidden(routes: [Route], certificate: Certificate) :: Result(:ok, String) do
+    let shown = List.find(routes, fn route ->
+      let place = Route.folder(route)
+
+      place != nil and Folder.shows_key?(place, certificate.key_place, certificate.key)
+    end)
+
+    case shown do
+      nil -> {:ok, :ok}
+
+      route ->
+        {:error, "folders: #{Route.folder(route)} has #{Place.name(certificate.key_place)}, the key of the certificate"}
+    end
+  end
+end

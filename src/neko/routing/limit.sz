@@ -1,0 +1,38 @@
+from neko import { Limiter, Middleware, Request }
+
+mod Limit do
+  pub type Limit = :none | {:limit, Limiter, Middleware} | {:wrong, String}
+
+  pub fn of(asked: {Int, Limiter.Every}?, by: ((Request) -> String?)?) :: Limit do
+    case asked do
+      {count, every} when count > 0 ->
+        let limiter = Limiter.open(count, every)
+
+        {:limit, limiter, Limiter.around(limiter, by)}
+
+      {count, _} -> {:wrong, "limit: #{count} is not a number of requests"}
+
+      nil when by != nil -> {:wrong, "limit_by: needs limit:, such as limit: {100, :minute}"}
+
+      nil -> :none
+    end
+  end
+
+  # The app limit counts inside its middlewares. The last list has what is wrong with it.
+  pub fn of_app(limit: Limit, routes: [Route], middlewares: [Middleware]) :: {[Route], [Middleware], [String]} do
+    case limit do
+      {:limit, limiter, counted} ->
+        let known = List.map(routes, fn route -> %Route{route | limiters: [limiter | route.limiters]} end)
+
+        {known, middlewares ++ [counted], []}
+
+      {:wrong, why} -> {routes, middlewares, ["@Neko.app: #{why}"]}
+
+      :none -> {routes, middlewares, []}
+    end
+  end
+
+  pub fn closed(routes: [Route]) :: :ok do
+    List.each(routes, fn route -> List.each(route.limiters, fn one -> Limiter.close(one) end) end)
+  end
+end

@@ -1,0 +1,256 @@
+from std.net import { Ip }
+from std.text import { Base64 }
+from std.net.http import { Http }
+from neko.bodies import { BodySource }
+from neko.watching import { Watching }
+from std.os import { Mailbox, Processes }
+from std.os.Processes import { ExitReason }
+from neko.serving import { Bare, Dispatch, Fixed }
+from neko.streams import { Later, Page, Parts, Talk, Wire }
+
+# Calls an app without a port, as from 127.0.0.1.
+mod TestClient do
+  # The target is a path with its query. A body is JSON unless `headers` has a content-type.
+  pub fn request(
+    app: App,
+    method: String,
+    target: String,
+    headers: [{String, String}] = [],
+    body: String = ""
+  ) :: Response.Raw do
+    let answered = answer(app, method, target, headers, body)
+
+    if (method == "HEAD") do
+      Later.dropped(answered.later)
+      %Response.Raw{answered.response | body: Binary.new(0)}
+    else
+      joined(answered.response, answered.later)
+    end
+  end
+
+  fn joined(response: Response.Raw, later: [Later]) :: Response.Raw do
+    case later do
+      [{:parts, parts} | _] ->
+        let {body, whole} = Parts.joined(parts)
+
+        %Response.Raw{response | body: body, goes_on: not whole}
+
+      _ -> response
+    end
+  end
+
+  # A text: name and value. A file: field name, file name, type and content.
+  pub type Field = {:text, String, String} | {:file, String, String, String, String}
+
+  pub fn submit(app: App, target: String, fields: [Field], headers: [{String, String}] = []) :: Response.Raw do
+    let line = "--neko-test-form"
+    let parts = List.map(fields, fn field -> "#{line}\r\n#{written(field)}\r\n" end)
+    let kind = {"content-type", "multipart/form-data; boundary=neko-test-form"}
+
+    request(app, "POST", target, headers: [kind | headers], body: "#{String.concat(parts)}#{line}--\r\n")
+  end
+
+  fn written(field: Field) :: String do
+    let start = "Content-Disposition: form-data; name="
+
+    case field do
+      {:text, name, text} -> "#{start}\"#{name}\"\r\n\r\n#{text}"
+
+      {:file, name, filename, kind, text} ->
+        "#{start}\"#{name}\"; filename=\"#{filename}\"\r\nContent-Type: #{kind}\r\n\r\n#{text}"
+    end
+  end
+
+  # Opens a @Neko.events route and gives its answer and the first `count` events. Stops when one takes longer than
+  # `within_ms`.
+  pub fn listen(
+    app: App,
+    target: String,
+    headers: [{String, String}] = [],
+    count: Int = 1,
+    within_ms: Int = 1000
+  ) :: {Response.Raw, [Event(String)]} do
+    let answered = answer(app, "GET", target, headers, "")
+
+    case answered.later do
+      [{:events, next} | _] -> {answered.response, heard(next, count, within_ms, [])}
+      _ -> {answered.response, []}
+    end
+  end
+
+  # Opens a @Neko.socket route, sends `says`, and gives the first `count` messages: JSON, or Base64 for octets. The
+  # last value is the close code when the server closed first, or nil.
+  pub fn talk(
+    app: App,
+    target: String,
+    says: [String],
+    headers: [{String, String}] = [],
+    count: Int = 1,
+    within_ms: Int = 1000
+  ) :: {Response.Raw, [String], Int?} do
+    let answered = answer(app, "GET", target, [{"upgrade", "websocket"} | headers], "")
+
+    case answered.later do
+      [{:talk, talk} | _] ->
+        let {found, code} = talked(talk, says, count, within_ms)
+
+        {answered.response, found, code}
+
+      _ -> {answered.response, [], nil}
+    end
+  end
+
+  type Answer = {:word, String} | {:goodbye, Int}
+
+  fn talked(talk: Talk, says: [String], count: Int, ms: Int) :: {[String], Int?} do
+    let held: Mailbox(Answer) = Mailbox.open()
+    let box = Mailbox.pid(held)
+    let told: Mailbox(Talk.Told) = Mailbox.open()
+    let open = talk.open
+    let hear = open(
+      %Wire{
+        write: fn words ->
+          let shown = case words do
+            {:text, text} -> text
+            {:octets, octets} -> "\"#{Base64.encode(octets)}\""
+          end
+
+          Processes.post(box, {:word, shown})
+          {:ok, :ok}
+        end,
+        next: fn -> :ok end,
+        close: fn code, _ -> Processes.post(box, {:goodbye, code}) end
+      },
+      Mailbox.pid(told)
+    )
+    let function = Talk.begun(told)
+
+    case function do
+      nil -> :ok
+      pid -> Processes.monitor(pid, box, fn _, why -> {:goodbye, if (why == :normal), do: 1000, else: 1011} end)
+    end
+    List.each(says, fn text -> hear({:text, text}) end)
+    let {found, code} = answers(held, count, ms, [])
+
+    hear({:closed, if (code == nil), do: 1000, else: code, ""})
+    Talk.closed(talk, told, function)
+    {found, code}
+  end
+
+  fn answers(held: Mailbox(Answer), count: Int, ms: Int, sink found: [String]) :: {[String], Int?} do
+    case if (count > 0), do: Mailbox.take(held, ms), else: :empty do
+      {:value, {:word, text}} -> answers(held, count - 1, ms, [text | found])
+      {:value, {:goodbye, code}} -> {List.reverse(found), code}
+      :empty -> {List.reverse(found), nil}
+    end
+  end
+
+  fn heard(next: Page.Next, count: Int, ms: Int, sink found: [Event(String)]) :: [Event(String)] do
+    let told = if (count > 0), do: next(ms), else: :nothing
+
+    case told do
+      {:event, data, name, id} -> heard(next, count - 1, ms, [%Event{data: data, name: name, id: id} | found])
+      :nothing -> List.reverse(found)
+    end
+  end
+
+  pub type Told = {:answer, Dispatch.Answer(Asked)} | {:given_up, Response.Raw} | {:ended, ExitReason}
+
+  pub struct Asked do
+    body: Binary
+    box: Pid(Told)
+  end
+
+  fn answer(
+    app: App,
+    method: String,
+    target: String,
+    headers: [{String, String}],
+    body: String
+  ) :: Dispatch.Answer(Asked) do
+    let {path, query} = cut(target)
+    let lowered = List.map(headers, fn header -> lower(header) end)
+    let typed = body == "" or Request.find(lowered, "content-type") != nil
+    let whole = if (typed), do: lowered, else: [{"content-type", "application/json"} | lowered]
+    let host = Request.find(lowered, "host")
+    let incoming = %Dispatch.Incoming{
+      method: method,
+      path: path,
+      query: query,
+      host: if (host == nil), do: "localhost", else: host,
+      peer: Ip.loopback(),
+      upgrades: Http.has_token?(lowered, "upgrade", "websocket"),
+      headers: whole
+    }
+
+    let answered = asked(app, incoming, Binary.from_string(body))
+
+    Watching.over(app.watching, incoming, answered, answered.response.status, false)
+    answered
+  end
+
+  fn asked(app: App, incoming: Dispatch.Incoming, body: Binary) :: Dispatch.Answer(Asked) do
+    let held: Mailbox(Told) = Mailbox.open()
+    let box = Mailbox.pid(held)
+    let source = %Asked{body: body, box: box}
+    let child = Processes.launch_monitored(
+      fn -> Processes.post(box, {:answer, Dispatch.answer(app, incoming, source)}) end,
+      box,
+      fn _, why -> {:ended, why} end
+    )
+
+    Processes.tie(child, self())
+    let told = Mailbox.take(held, -1)
+
+    Mailbox.close(held)
+    case told do
+      {:value, {:answer, answered}} -> sent(answered)
+      {:value, {:given_up, response}} -> %Dispatch.Answer{response: response, source: source}
+      _ -> exit(:no_answer)
+    end
+  end
+
+  fn sent(answered: Dispatch.Answer(Asked)) :: Dispatch.Answer(Asked) do
+    if (List.all?(answered.response.headers, fn header -> Fixed.sendable?(header) end)) do
+      answered
+    else
+      Later.dropped(answered.later)
+      %Dispatch.Answer{answered | response: Bare.empty(500), later: []}
+    end
+  end
+
+  fn lower(header: {String, String}) :: {String, String} do
+    let {name, value} = header
+
+    {String.lower(name), value}
+  end
+
+  pub fn close(app: App) :: :ok do
+    let close = app.close
+
+    close(0)
+  end
+
+  fn cut(target: String) :: {String, String} do
+    case String.split_once(target, "?") do
+      nil -> {target, ""}
+      pair -> pair
+    end
+  end
+end
+
+impl BodySource, for: TestClient.Asked do
+  pub fn read(source, limit) do
+    let {read, _} = BodySource.read(source.body, limit)
+
+    {read, source}
+  end
+
+  pub fn form(source, content_type, limits, place) do
+    let {read, _} = BodySource.form(source.body, content_type, limits, place)
+
+    {read, source}
+  end
+
+  pub fn give_up(source, response), do: Processes.post(source.box, {:given_up, response})
+end

@@ -1,0 +1,89 @@
+from std.net.http import { HttpStop }
+from std.os import { Clock, Mailbox, Process, Processes, Task }
+
+# Graceful shutdown. The first signal lets running requests finish, and the second exits at once.
+mod Farewell do
+  type Message = {:stop, Process.StopSignal}
+
+  # Docker kills after 10 s: 8 s for the requests and this for closing.
+  fn close_ms() :: Int, do: 1500
+
+  # `ms` is for the running requests. `close` gets the time that is left. With 0 the signals are not handled.
+  pub fn around(ms: Int, shared serve: (HttpStop?) -> t, shared close: (Int) -> :ok) :: t do
+    if (ms <= 0) do
+      let served = serve(nil)
+
+      close(0)
+      served
+    else
+      let stop = HttpStop.new()
+      let ready: Mailbox(Bool) = Mailbox.open()
+      let told = Mailbox.pid(ready)
+      let listener = Task.async(fn -> listening(stop, ms, told) end)
+      let _ = Mailbox.take(ready, 5000)
+      let served = serve(stop)
+
+      if (Mailbox.take(ready, 0) != :empty) do
+        closed(Task.await(listener, -1), close)
+      else
+        Task.shutdown(listener)
+        close(0)
+      end
+      served
+    end
+  end
+
+  # Exits if closing hangs, so that the log says why.
+  fn closed(deadline: Int, shared close: (Int) -> :ok) :: :ok do
+    let left = Int.max(1, deadline - now())
+
+    case Task.try_await(Task.async(fn -> close(left) end), left) do
+      {:ok, _} ->
+        :ok
+
+      {:error, _} ->
+        Log.error("what is of the app was not closed in time; the program ends with 1")
+        Processes.exited(1)
+    end
+  end
+
+  fn now() :: Int, do: Clock.monotonic_ns() / 1000000
+
+  fn listening(stop: HttpStop, ms: Int, ready: Pid(Bool)) :: Int receives Message do
+    let heard = Process.on_stop(self(), fn why -> {:stop, why} end)
+
+    Processes.post(ready, true)
+    case heard do
+      {:ok, _} ->
+        receive do
+          {:stop, why} ->
+            let deadline = now() + ms + close_ms()
+
+            Processes.post(ready, true)
+            stopped(stop, ms, why)
+            deadline
+        end
+
+      {:error, :taken} ->
+        Log.warning("the program listens to the signals itself, so they do not end the server")
+        0
+    end
+  end
+
+  fn stopped(stop: HttpStop, ms: Int, why: Process.StopSignal) :: :ok do
+    let name = if (why == :terminate), do: "SIGTERM", else: "SIGINT"
+
+    Log.info("#{name}: no new connection, and up to #{ms} ms for the requests that run; a second signal ends at once")
+    let cut = HttpStop.now(stop, within_ms: ms)
+
+    Log.info(ended(cut))
+  end
+
+  fn ended(cut: Int) :: String do
+    case cut do
+      0 -> "every request was answered"
+      1 -> "1 request was cut"
+      _ -> "#{cut} requests were cut"
+    end
+  end
+end

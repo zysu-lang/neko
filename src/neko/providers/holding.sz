@@ -1,0 +1,43 @@
+from neko.serving import { Log }
+from std.os import { Processes }
+from std.os.Processes import { ExitReason }
+
+# Counts the open values of requests, so that the values of the app close after them.
+mod Holding do
+  pub type Message = {:enter, AnyPid} | {:DOWN, AnyPid, ExitReason} | {:emptied, Reply(:ok)}
+
+  pub fn start() :: Pid(Message) do
+    spawn fn -> counting(0, []) end
+  end
+
+  # Waits for at most half of `left`, or 5 s without a limit, to leave time for the values of the app.
+  pub fn emptied(holding: Pid(Message), left: Int) :: :ok do
+    let ms = if (left <= 0), do: 5000, else: Int.max(1, left / 2)
+
+    case try_call(holding, fn r -> {:emptied, r} end, timeout: ms) do
+      {:ok, _} -> :ok
+
+      {:error, _} ->
+        if (Processes.exit_reason(holding) == nil) do
+          Log.warning("a value of a request was still open after #{ms} ms")
+        end
+        Processes.kill(holding)
+    end
+  end
+
+  fn counting(open: Int, asked: [Reply(:ok)]) :: :ok receives Message do
+    if (open == 0 and List.length(asked) > 0) do
+      List.each(asked, fn r -> reply r, :ok end)
+    else
+      receive do
+        {:enter, who} ->
+          Processes.monitor(who)
+          counting(open + 1, asked)
+
+        {:DOWN, _, _} -> counting(open - 1, asked)
+
+        {:emptied, r} -> counting(open, [r | asked])
+      end
+    end
+  end
+end

@@ -1,0 +1,134 @@
+from std.os import { Clock }
+from neko import { Response }
+from neko.routing import { Route }
+from std.text import { Base64, Json }
+from std.crypto import { Hmac, Secret }
+from std.codec import { Decode, Encode }
+
+# Signs cookies with HMAC-SHA-256 as "VALUE.END.SIGNATURE": JSON in base64url, the expiry in seconds since 1970, and a
+# signature of both and of the cookie name. The client can read it but not change, rename or extend it.
+mod CookieKeys do
+  pub struct ready: [Hmac]
+
+  # RFC 2104, 3: a key shorter than the digest weakens the signature.
+  fn least_bytes() :: Int, do: 32
+
+  fn signature_bytes() :: Int, do: 43
+
+  pub fn of(keys: [String]) :: Result(CookieKeys, String) do
+    let short = List.find(List.range(0, List.length(keys)), fn at -> size(List.at(keys, at)) < least_bytes() end)
+
+    cond do
+      keys == [] ->
+        {:error, "it gives no key"}
+
+      short != nil ->
+        {
+          :error,
+          "key #{short + 1} has #{size(List.at(keys, short))} octets, and needs #{least_bytes()} or more, from " <>
+            "chance: openssl rand -base64 32"
+        }
+
+      true ->
+        {:ok, %CookieKeys{ready: List.map(keys, fn key -> Hmac.ready(Binary.from_string(key)) end)}}
+    end
+  end
+
+  pub fn of_app(give: (() -> {:ok, [String]} | {:error, String})?, routes: [Route]) :: Result(CookieKeys?, [String]) do
+    if (give == nil) do
+      case List.find(routes, fn route -> List.any?(route.seen, fn one -> one.signed end) end) do
+        nil -> {:ok, nil}
+        route -> {:error, ["#{Route.show(route)}: @Neko.signed_cookie needs cookie_keys: in @Neko.app"]}
+      end
+    else
+      let made = with {:ok, keys} <- give() do
+        of(keys)
+      end
+
+      case made do
+        {:ok, keys} -> {:ok, keys}
+        {:error, why} -> {:error, ["@Neko.app: cookie_keys: #{why}"]}
+      end
+    end
+  end
+
+  fn size(key: String?) :: Int, do: if (key == nil), do: 0, else: String.byte_size(key)
+
+  pub fn unsigned(value: t, max_age_s: Int) :: Result(String, String) when t: Encode do
+    with {:ok, json} <- Json.encode_binary(value) do
+      {:ok, "#{Base64.encode_url(json)}.#{Clock.now() + max_age_s}"}
+    end
+  end
+
+  pub fn signed(keys: CookieKeys, name: String, unsigned: String) :: String do
+    case keys.ready do
+      [first | _] -> "#{unsigned}.#{signature(first, name, unsigned)}"
+      [] -> unsigned
+    end
+  end
+
+  # The signed text starts with its purpose, so a signature made elsewhere with the same key is not valid here. A
+  # cookie name has no =, so the text is unambiguous.
+  fn signature(key: Hmac, name: String, unsigned: String) :: String do
+    Base64.encode_url(Hmac.signed(key, Binary.from_string("neko cookie 1:#{name}=#{unsigned}")))
+  end
+
+  # Takes the first valid one: another host of the same domain may have set a cookie with the same name.
+  pub fn opened(keys: CookieKeys, name: String, given: [String], type t) :: t? when t: Decode do
+    case given do
+      [] -> nil
+
+      [first | rest] ->
+        case value(keys, name, first, t) do
+          nil -> opened(keys, name, rest, t)
+          found -> found
+        end
+    end
+  end
+
+  fn value(keys: CookieKeys, name: String, text: String, type t) :: t? when t: Decode do
+    let at = String.byte_size(text) - signature_bytes() - 1
+
+    if (at < 0 or String.byte_at(text, at) != 46) do
+      nil
+    else
+      let unsigned = String.slice(text, 0, at)
+      let given = String.slice(text, at + 1, signature_bytes())
+      let good = List.any?(keys.ready, fn key -> Secret.same?(given, signature(key, name, unsigned)) end)
+
+      if (good), do: in_time(unsigned, t), else: nil
+    end
+  end
+
+  fn in_time(unsigned: String, type t) :: t? when t: Decode do
+    case String.split_once(unsigned, ".") do
+      nil -> nil
+
+      {written, ends} ->
+        let end_at = String.to_int(ends)
+        let json = Base64.decode_url(written)
+
+        if (json == nil or end_at == nil or Clock.now() >= end_at) do
+          nil
+        else
+          case Json.decode(t, json) do
+            {:ok, value} -> value
+            {:error, _} -> nil
+          end
+        end
+    end
+  end
+
+  pub fn finished(keys: CookieKeys?, sink response: Response.Raw) :: Response.Raw do
+    case {response.unsigned, keys} do
+      {[], _} -> response
+
+      {[first | _], nil} -> Response.unsendable(response, "#{first.name}: the app has no cookie_keys: to sign it")
+
+      {[first | rest], found} ->
+        let cookie = %SetCookie{first | value: signed(found, first.name, first.value)}
+
+        finished(found, Response.with_written(%Response.Raw{response | unsigned: rest}, cookie))
+    end
+  end
+end

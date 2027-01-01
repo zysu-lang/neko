@@ -1,0 +1,12 @@
+from neko import { Response }
+
+mod Bare do
+  pub fn empty(status: Int) :: Response.Raw, do: %Response.Raw{status: status, body: Binary.new(0)}
+
+  pub fn beginning(kind: String) :: Response.Raw do
+    %Response.Raw{status: 200, headers: [{"content-type", kind}], body: Binary.new(0), goes_on: true}
+  end
+
+  # The headers that a middleware adds to it do not reach the client.
+  pub fn switching() :: Response.Raw, do: %Response.Raw{status: 101, body: Binary.new(0), goes_on: true}
+end

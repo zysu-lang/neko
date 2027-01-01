@@ -1,0 +1,437 @@
+from neko import { Neko }
+from std.text import { Json }
+from std.codec import { Codec }
+from std.compile.annotations import { FieldInfo, PayloadShape, TypeName }
+from std.compile.annotations.TypeShape import { FieldShape, VariantShape }
+
+# The types of a document by full name, and the JSON Schema of each.
+mod Book do
+  pub type Part = {Shape.Wire, Shape.Ruled}
+  pub type WireVariant = VariantShape(
+    Codec.NoNote,
+    Json.StructOptions,
+    Json.UnionOptions,
+    Json.FieldOptions,
+    Json.VariantOptions
+  )
+
+  # `asked` are the types that a client sends. There a field with a default is optional.
+  pub struct
+    names: %{String => String},
+    parts: %{String => Part},
+    asked: [String],
+    given: [String],
+    # Records that take no other field, with the names that are ignored.
+    closed: [{String, [String]}] = []
+
+  struct Choice do
+    name: String
+    holds: [TypeName]
+    part: Part?
+    doc: String = ""
+  end
+
+  pub fn of(asked: [Shape], given: [Shape]) :: Book do
+    let all = parts(asked) ++ parts(given)
+
+    %Book{
+      names: Names.short(List.uniq(fulls(all) ++ [error_name(), invalid_name()])),
+      parts: Map.from_pairs(List.map(all, fn part -> {Shape.full(part), part} end)),
+      asked: List.uniq(fulls(parts(asked))),
+      given: List.uniq(fulls(parts(given)))
+    }
+  end
+
+  # A record read in two different ways stays open, because the document has it once.
+  pub fn closing(book: Book, asked: [{Shape, [String]?}]) :: Book do
+    let ways = List.flat_map(asked, fn one ->
+      let {shape, ignored} = one
+
+      List.map(shape.parts, fn part -> {Shape.full(part), ignored} end)
+    end)
+    let closed = List.flat_map(List.uniq(ways), fn one ->
+      let {full, ignored} = one
+      let others = List.any?(ways, fn other ->
+        let {name, way} = other
+
+        name == full and way != ignored
+      end)
+
+      if (ignored == nil or others), do: [], else: [{full, ignored}]
+    end)
+
+    %Book{book | closed: closed}
+  end
+
+  fn parts(shapes: [Shape]) :: [Part], do: List.flat_map(shapes, fn shape -> shape.parts end)
+
+  fn fulls(parts: [Part]) :: [String], do: List.map(parts, fn part -> Shape.full(part) end)
+
+  pub fn error_name() :: String, do: "neko.Error"
+
+  pub fn invalid_name() :: String, do: "neko.Invalid"
+
+  pub fn reference(book: Book, full: String) :: Node, do: Schema.reference(Map.get_or(book.names, full, full))
+
+  pub fn schema(book: Book, name: TypeName) :: Node do
+    case name do
+      {:simple, text} -> Schema.simple(text)
+
+      {:named, "std.text.Json.Value"} -> Schema.object([])
+
+      {:named, full} ->
+        let scalar = Schema.scalar(full)
+
+        if (scalar == nil), do: reference(book, full), else: scalar
+
+      {:optional, inner} -> Schema.or_null(schema(book, inner))
+
+      {:list, inner} -> Schema.list(schema(book, inner))
+
+      {:map, inner} -> Schema.map(schema(book, inner))
+
+      {:tuple, items} -> Schema.tuple(List.map(items, fn item -> schema(book, item) end))
+
+      {:choice, tags} -> union(book, nil, List.map(tags, fn tag -> in_place(tag) end))
+
+      {:other, _} -> Schema.object([])
+    end
+  end
+
+  # For a type read from one text, as in a query. An enumeration is a bare word there.
+  pub fn text_schema(book: Book, shape: Shape) :: Node do
+    let scalar = case shape.name do
+      {:named, full} -> Schema.scalar(full)
+      _ -> nil
+    end
+
+    cond do
+      scalar != nil -> scalar
+      shape.word != nil -> shape.word
+      true -> of_words(book, shape)
+    end
+  end
+
+  fn of_words(book: Book, shape: Shape) :: Node do
+    case shape.parts do
+      [{{:union, _, _, note, variants}, _} | _] when note.tag != nil ->
+        Schema.words(List.map(variants, fn one -> wire_name(note, one) end))
+
+      _ -> schema(book, shape.name)
+    end
+  end
+
+  pub fn components(book: Book, schemas: Node) :: [{String, Node}] do
+    let by_name = Map.from_pairs(List.map(Map.pairs(book.names), fn pair -> turned(pair) end))
+
+    reached(book, by_name, Schema.names(schemas), [])
+  end
+
+  fn turned(pair: {String, String}) :: {String, String} do
+    let {full, name} = pair
+
+    {name, full}
+  end
+
+  fn reached(
+    book: Book,
+    by_name: %{String => String},
+    wanted: [String],
+    sink found: [{String, Node}]
+  ) :: [{String, Node}] do
+    case wanted do
+      [] ->
+        List.reverse(found)
+
+      [name | rest] ->
+        let known = List.any?(found, fn one -> name_of(one) == name end)
+
+        if (known) do
+          reached(book, by_name, rest, found)
+        else
+          let schema = component(book, Map.get_or(by_name, name, name))
+
+          reached(book, by_name, rest ++ Schema.names(schema), [{name, schema} | found])
+        end
+    end
+  end
+
+  fn name_of(pair: {String, Node}) :: String do
+    let {name, _} = pair
+
+    name
+  end
+
+  fn component(book: Book, full: String) :: Node do
+    case Map.get(book.parts, full) do
+      nil -> own(full)
+      part -> described(book, part)
+    end
+  end
+
+  fn own(full: String) :: Node do
+    let kind = {"error", Schema.typed("string")}
+
+    if (full == error_name()) do
+      Schema.record([kind], ["error"])
+    else
+      let places = ["in", "path", "message"]
+      let fault = Schema.record(List.map(places, fn name -> {name, Schema.typed("string")} end), places)
+
+      Schema.record([kind, {"fields", Schema.list(fault)}], ["error", "fields"])
+    end
+  end
+
+  pub fn own_form?(book: Book, full: String) :: Bool do
+    case Map.get(book.parts, full) do
+      nil ->
+        false
+
+      part ->
+        let {wire, _} = part
+        let derives = Shape.info(wire).derives
+
+        (List.member?(book.asked, full) and not List.member?(derives, "Decode")) or
+          (List.member?(book.given, full) and not List.member?(derives, "Encode"))
+    end
+  end
+
+  # The form is unknown, so the schema takes anything and says so.
+  fn unknown_form(doc: String) :: Node do
+    let told = "A form of its own, which this document does not know."
+
+    Schema.object([{"description", Schema.text(if (doc == ""), do: told, else: doc <> "\n\n" <> told)}])
+  end
+
+  fn described(book: Book, part: Part) :: Node do
+    let {wire, _} = part
+
+    if (own_form?(book, Shape.full(part))), do: unknown_form(Shape.info(wire).doc), else: derived(book, part)
+  end
+
+  fn derived(book: Book, part: Part) :: Node do
+    let {wire, _} = part
+    let info = Shape.info(wire)
+
+    case wire do
+      {:struct, _, _, _, _} ->
+        let schema = Schema.extended(record(book, part, [], []), Schema.described(info.doc))
+
+        case ModelExample.nodes(book, part) do
+          [] ->
+            by_field(schema, ModelExample.fields(book, part))
+
+          examples ->
+            exampled(schema, List.map(examples, fn one ->
+              let {_, node} = one
+
+              node
+            end))
+        end
+
+      {:union, _, _, note, variants} ->
+        let choices = List.map(variants, fn one -> choice(book, note, one) end)
+        let schema = union(book, note.tag, choices)
+        let whole = String.join(List.filter([info.doc, told(choices)], fn text -> text != "" end), "\n\n")
+
+        Schema.extended(schema, Schema.described(whole))
+    end
+  end
+
+  fn exampled(schema: Node, examples: [Node]) :: Node do
+    Schema.extended(schema, [{"examples", {:array, examples}}])
+  end
+
+  fn by_field(schema: Node, examples: [{String, Node}]) :: Node do
+    case Node.get(schema, "properties") do
+      nil ->
+        schema
+
+      properties ->
+        let changed = List.flat_map(examples, fn pair ->
+          let {name, example} = pair
+          let field = Node.get(properties, name)
+
+          if (field == nil), do: [], else: [{name, exampled(field, [example])}]
+        end)
+
+        Schema.extended(schema, [{"properties", Schema.extended(properties, changed)}])
+    end
+  end
+
+  fn told(choices: [Choice]) :: String do
+    let bare = List.filter(choices, fn one -> one.holds == [] and one.doc != "" end)
+
+    String.join(List.map(bare, fn one -> "- #{one.name}: #{one.doc}" end), "\n")
+  end
+
+  fn record(book: Book, part: Part, before: [{String, Node}], needed: [String]) :: Node do
+    case part do
+      {{:struct, info, _, note, fields}, {:struct, _, _, _, ruled}} ->
+        let both = List.filter(List.zip(fields, ruled), fn pair -> shown?(pair) end)
+        let asked = List.member?(book.asked, info.full)
+        let written = List.map(both, fn pair -> field(book, note, pair) end)
+        let required = List.flat_map(both, fn pair -> required(note, pair, asked) end)
+
+        closed(book, info.full, Schema.record(before ++ written, needed ++ required))
+
+      _ -> Schema.object([])
+    end
+  end
+
+  fn name_of_closed(one: {String, [String]}) :: String do
+    let {full, _} = one
+
+    full
+  end
+
+  fn closed(book: Book, full: String, schema: Node) :: Node do
+    let found = List.find(book.closed, fn one -> name_of_closed(one) == full end)
+
+    if (found == nil) do
+      schema
+    else
+      let {_, ignored} = found
+      let properties = Node.get(schema, "properties")
+      let known = if (properties == nil), do: Schema.object([]), else: properties
+      let left = List.filter(ignored, fn name -> Node.get(known, name) == nil end)
+      let more = List.map(left, fn name ->
+        {name, Schema.object(Schema.described("It may be sent, and is not read."))}
+      end)
+
+      Schema.extended(schema, [{"properties", Schema.extended(known, more)}, {"additionalProperties", {:bool, false}}])
+    end
+  end
+
+  type Pair = {FieldShape(Json.FieldOptions), FieldShape(Neko.FieldRule)}
+
+  fn shown?(pair: Pair) :: Bool do
+    let {{:field, _, note}, _} = pair
+
+    not note.skip
+  end
+
+  fn field(book: Book, record: Json.StructOptions, pair: Pair) :: {String, Node} do
+    let {{:field, info, note}, {:field, _, rule}} = pair
+    let schema = ruled(book, info.holds, Rule.schema(rule))
+    let default = Default.node(book, info.default, info.holds)
+    let extra = if (default == nil), do: [], else: [{"default", default}]
+    let secret = if (info.hidden), do: [{"writeOnly", {:bool, true}}], else: []
+
+    {Json.wire_name(record, info, note), Schema.extended(schema, extra ++ secret ++ Schema.described(info.doc))}
+  end
+
+  fn ruled(book: Book, holds: TypeName, rule: [{String, Node}]) :: Node do
+    case holds do
+      {:optional, inner} -> Schema.or_null(ruled(book, inner, rule))
+      _ -> Schema.extended(schema(book, holds), rule)
+    end
+  end
+
+  fn required(record: Json.StructOptions, pair: Pair, asked: Bool) :: [String] do
+    let {{:field, info, note}, _} = pair
+    let left_out = if (asked), do: may_miss?(info), else: info.optional and note.omit_nil
+
+    if (left_out), do: [], else: [Json.wire_name(record, info, note)]
+  end
+
+  fn may_miss?(info: FieldInfo) :: Bool, do: info.optional or info.has_default
+
+  pub fn wire_name(note: Json.UnionOptions, one: WireVariant) :: String do
+    let {:variant, info, own, _} = one
+
+    Json.variant_name(note, info, own)
+  end
+
+  fn choice(book: Book, note: Json.UnionOptions, one: WireVariant) :: Choice do
+    let {:variant, info, _, _} = one
+    let record: PayloadShape = :record
+    let part = if (info.shape == record), do: held(book, info.holds), else: nil
+
+    %Choice{name: wire_name(note, one), holds: info.holds, part: part, doc: info.doc}
+  end
+
+  fn in_place(tag: {String, [TypeName]}) :: Choice do
+    let {name, holds} = tag
+
+    %Choice{name: name, holds: holds, part: nil}
+  end
+
+  fn held(book: Book, holds: [TypeName]) :: Part? do
+    case holds do
+      [{:named, full}] -> only_record(Map.get(book.parts, full))
+      _ -> nil
+    end
+  end
+
+  fn only_record(part: Part?) :: Part? do
+    case part do
+      nil ->
+        nil
+
+      {wire, ruled} ->
+        case wire do
+          {:struct, _, _, _, _} -> {wire, ruled}
+          _ -> nil
+        end
+    end
+  end
+
+  # Names alone are one enumeration, unless the union asks for objects.
+  fn union(book: Book, tag: String?, choices: [Choice]) :: Node do
+    let {bare, holding} = List.partition(choices, fn one -> one.holds == [] and tag == nil end)
+    let names = List.map(bare, fn one -> one.name end)
+    let words = if (names == []), do: [], else: [Schema.words(names)]
+    let key = if (tag == nil), do: "type", else: tag
+
+    case words ++ List.map(holding, fn one -> alternative(book, key, one) end) do
+      [only] -> only
+      many -> Schema.object([{"oneOf", {:array, many}}])
+    end
+  end
+
+  fn alternative(book: Book, key: String, one: Choice) :: Node do
+    let first = {key, Schema.constant(one.name)}
+    let schema = case one.part do
+      nil -> beside(book, key, first, one.holds)
+      part -> record(book, part, [first], [key])
+    end
+
+    Schema.extended(schema, Schema.described(one.doc))
+  end
+
+  fn beside(book: Book, key: String, first: {String, Node}, holds: [TypeName]) :: Node do
+    case holds do
+      [] -> Schema.record([first], [key])
+      [only] -> Schema.record([first, {"value", schema(book, only)}], [key, "value"])
+      many -> Schema.record([first, {"values", schema(book, {:tuple, many})}], [key, "values"])
+    end
+  end
+
+  pub fn word(book: Book, holds: TypeName, name: String) :: String? do
+    case holds do
+      {:optional, inner} ->
+        word(book, inner, name)
+
+      {:named, full} ->
+        case Map.get(book.parts, full) do
+          {{:union, _, _, note, variants}, _} when note.tag == nil ->
+            let found = List.find(variants, fn one -> tag(one) == name end)
+
+            if (found == nil), do: nil, else: wire_name(note, found)
+
+          _ -> nil
+        end
+
+      {:choice, _} -> name
+
+      _ -> nil
+    end
+  end
+
+  pub fn tag(one: WireVariant) :: String do
+    let {:variant, info, _, _} = one
+
+    info.tag
+  end
+end

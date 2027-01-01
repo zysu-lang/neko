@@ -1,0 +1,12 @@
+from std.net.http import { Answer, Given, Kind }
+
+# A page as a type of its own: this is all that Neko needs to send one.
+mod Page do
+  pub struct html: String
+end
+
+impl Answer, for: Page do
+  fn kind(type self), do: %Kind{content: "text/html; charset=utf-8"}
+
+  fn given(value), do: %Given{body: {:octets, Binary.from_string(value.html)}}
+end

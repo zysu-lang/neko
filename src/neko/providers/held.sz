@@ -1,0 +1,123 @@
+from neko import { Neko }
+from neko.serving import { Log }
+from std.os import { Processes }
+from std.os.Processes import { ExitReason }
+
+# A value that must be closed, such as a transaction. Its own process makes and keeps it, and watches the owner, so it
+# closes even if the owner is killed while the value is being made.
+mod Held do
+  pub type Step(t, stop) = {:made, t} | {:stopped, stop} | {:ended, Ended}
+
+  pub type Ended = :ok | {:error, String}
+
+  # {:cut, why} comes before the kill, because a death does not say who asked for it.
+  pub type Message(t, stop) =
+    | {:value, Reply(Step(t, stop))}
+    | {:cut, Neko.Cut}
+    | {:close, Neko.Ending, Reply(Step(t, stop))}
+    | {:DOWN, AnyPid, ExitReason}
+
+  pub type Close(t) = (t, Neko.Ending) -> Ended
+
+  pub fn hold(
+    name: String,
+    make: () -> Result(t, stop),
+    close: Close(t),
+    owner: Pid(x),
+    holding: Pid(Holding.Message)?
+  ) :: Pid(Message(t, stop)) do
+    spawn fn ->
+      noted(holding)
+      making(name, make, close, owner)
+    end
+  end
+
+  fn noted(holding: Pid(Holding.Message)?) :: :ok do
+    case holding do
+      nil ->
+        :ok
+
+      found ->
+        send found, {:enter, self()}
+        :ok
+    end
+  end
+
+  # Waits as long as the owner lives. Gives `dead` when the keeper died.
+  pub fn value(held: Pid(Message(t, stop)), dead: stop) :: Result(t, stop) do
+    let step = try_call held, fn asker -> {:value, asker} end, timeout: -1
+
+    case step do
+      {:ok, {:made, value}} -> {:ok, value}
+      {:ok, {:stopped, why}} -> {:error, why}
+      _ -> {:error, dead}
+    end
+  end
+
+  pub fn close(held: Pid(Message(t, stop)), how: Neko.Ending) :: Ended do
+    let step = try_call held, fn asker -> {:close, how, asker} end, timeout: -1
+
+    case step do
+      {:ok, {:ended, ended}} -> ended
+      {:ok, _} -> :ok
+      {:error, why} -> {:error, "its process ended with #{why}"}
+    end
+  end
+
+  fn making(
+    name: String,
+    make: () -> Result(t, stop),
+    close: Close(t),
+    owner: Pid(x)
+  ) :: :ok receives Message(t, stop) do
+    Processes.monitor(owner)
+    case make() do
+      {:ok, value} -> keeping(name, value, close, nil)
+      {:error, why} -> stopping(why)
+    end
+  end
+
+  fn stopping(why: stop) :: :ok receives Message(t, stop) do
+    receive do
+      {:value, asker} -> reply asker, {:stopped, why}
+      {:close, _, asker} -> reply asker, {:ended, :ok}
+      {:cut, _} -> stopping(why)
+      {:DOWN, _, _} -> :ok
+    end
+  end
+
+  fn keeping(name: String, value: t, close: Close(t), cut: Neko.Cut?) :: :ok receives Message(t, stop) do
+    receive do
+      {:value, asker} ->
+        reply asker, {:made, value}
+        keeping(name, value, close, cut)
+
+      {:cut, why} ->
+        keeping(name, value, close, why)
+
+      # A cut client never gets an answer that was ready at the same moment.
+      {:close, how, asker} ->
+        reply asker, {:ended, close(value, if (cut == nil), do: how, else: {:cut, cut})}
+
+      # The owner is gone, so only the log hears about it.
+      {:DOWN, _, why} ->
+        logged(name, close(value, death(cut, why)))
+    end
+  end
+
+  pub fn logged(name: String, how: Ended) :: :ok do
+    case how do
+      :ok -> :ok
+      {:error, why} -> Log.error("#{name} was not closed: #{why}")
+    end
+  end
+
+  # :cancelled means that the server is stopping.
+  fn death(cut: Neko.Cut?, why: ExitReason) :: Neko.Ending do
+    cond do
+      cut != nil -> {:cut, cut}
+      why == :cancelled -> {:cut, :server_stopped}
+      true -> {:died, why}
+    end
+  end
+end

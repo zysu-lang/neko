@@ -1,0 +1,25 @@
+from neko import { Response }
+from std.net.http import { HttpExchange }
+
+# What follows the head of an answer. The route opens it, and the connection process runs it after all middlewares.
+mod Later do
+  pub type Later = {:events, Page.Next} | {:parts, Parts} | {:talk, Talk}
+
+  pub fn said(later: Later, exchange: HttpExchange, response: Response.Raw) :: HttpExchange do
+    case later do
+      {:events, next} -> Page.told(exchange, response.headers, next)
+      {:parts, parts} -> Parts.told(exchange, response, parts)
+      {:talk, talk} -> Talk.told(exchange, talk)
+    end
+  end
+
+  pub fn dropped(later: [Later]) :: :ok do
+    List.each(later, fn one ->
+      case one do
+        {:parts, parts} -> Parts.stopped(parts)
+        {:talk, talk} -> Talk.stopped(talk)
+        {:events, _} -> :ok
+      end
+    end)
+  end
+end

@@ -1,0 +1,114 @@
+# Writes set-cookie (RFC 6265 and 6265bis). What a browser would drop or misread is an error.
+mod SetCookie do
+  pub type SameSite = :lax | :strict | :none
+
+  pub struct
+    name: String,
+    hidden value: String,
+    max_age_s: Int? = nil,
+    same_site: SameSite = :lax,
+    script_may_read: Bool = false,
+    path: String? = nil,
+    domain: String? = nil
+
+  # Browsers drop a cookie with a longer name and value.
+  fn most_bytes() :: Int, do: 4096
+
+  # The error never has the value.
+  pub fn text(cookie: SetCookie) :: Result(String, String) do
+    case fault(cookie) do
+      nil -> {:ok, String.join(["#{cookie.name}=#{cookie.value}" | attributes(cookie)], "; ")}
+      why -> {:error, why}
+    end
+  end
+
+  fn attributes(cookie: SetCookie) :: [String] do
+    let path = if (cookie.path == nil), do: "/", else: cookie.path
+    let domain = if (cookie.domain == nil), do: [], else: ["Domain=#{cookie.domain}"]
+    let hidden = if (cookie.script_may_read), do: [], else: ["HttpOnly"]
+    let same_site = case cookie.same_site do
+      :lax -> "Lax"
+      :strict -> "Strict"
+      :none -> "None"
+    end
+    let age = if (cookie.max_age_s == nil), do: [], else: ["Max-Age=#{cookie.max_age_s}"]
+
+    ["Path=#{path}"] ++ domain ++ ["Secure"] ++ hidden ++ ["SameSite=#{same_site}"] ++ age
+  end
+
+  fn fault(cookie: SetCookie) :: String? do
+    let name = cookie.name
+    let path = cookie.path
+    let domain = cookie.domain
+    let age = cookie.max_age_s
+    let named = name_fault(name)
+    let size = String.byte_size(name) + String.byte_size(cookie.value)
+
+    cond do
+      named != nil ->
+        named
+
+      String.starts_with?(name, "__Host-") and (path != nil or domain != nil) ->
+        let what = if (domain != nil), do: "domain:", else: "path:"
+
+        "#{name}: __Host- is only for the whole of this host: take #{what} away, or the prefix"
+
+      not every?(cookie.value, &value_byte?/1) ->
+        "#{name}: its value has a sign that a cookie cannot have, such as a space, a comma, a quote or a ;"
+
+      size > most_bytes() ->
+        "#{name}: it has #{size} octets with its name, and a browser throws away one of more than #{most_bytes()}"
+
+      path != nil and not (String.starts_with?(path, "/") and every?(path, &path_byte?/1)) ->
+        "#{name}: path: has to start with /, and has no ; in it"
+
+      domain != nil and not (domain != "" and every?(domain, &host_byte?/1)) ->
+        "#{name}: domain: is the name of a host, such as example.com"
+
+      age != nil and age < 0 ->
+        "#{name}: max_age_s: is less than 0; to take the cookie away write Response.without_cookie"
+
+      true ->
+        nil
+    end
+  end
+
+  pub fn name_fault(name: String) :: String? do
+    let small = String.lower(name)
+    let wanted = List.find(["__Host-", "__Secure-"], fn prefix -> String.starts_with?(small, String.lower(prefix)) end)
+
+    cond do
+      not token?(name) -> "\"#{name}\" is not a name for a cookie"
+
+      wanted != nil and not String.starts_with?(name, wanted) ->
+        "\"#{name}\": the prefix is written #{wanted}, and any other writing is another cookie"
+
+      true -> nil
+    end
+  end
+
+  # RFC 9110, 5.6.2.
+  pub fn token?(name: String) :: Bool, do: name != "" and every?(name, &name_byte?/1)
+
+  fn every?(text: String, good?: (Int) -> Bool) :: Bool, do: every?(text, 0, good?)
+
+  fn every?(text: String, at: Int, good?: (Int) -> Bool) :: Bool do
+    at >= String.byte_size(text) or (good?(String.byte_at(text, at)) and every?(text, at + 1, good?))
+  end
+
+  fn name_byte?(byte: Int) :: Bool do
+    byte > 32 and byte < 127 and not String.contains?("\"(),/:;<=>?@[\\]{}", String.from_byte(byte))
+  end
+
+  # RFC 6265, 4.1.1.
+  fn value_byte?(byte: Int) :: Bool do
+    byte > 32 and byte < 127 and not String.contains?("\",;\\", String.from_byte(byte))
+  end
+
+  fn path_byte?(byte: Int) :: Bool, do: byte > 32 and byte < 127 and byte != 59
+
+  fn host_byte?(byte: Int) :: Bool do
+    (byte >= 97 and byte <= 122) or (byte >= 65 and byte <= 90) or (byte >= 48 and byte <= 57) or byte == 45 or
+      byte == 46
+  end
+end

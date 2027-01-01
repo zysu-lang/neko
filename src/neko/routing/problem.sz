@@ -1,0 +1,89 @@
+from neko import { Response }
+from std.text import { Json }
+from neko.serving import { Log }
+from std.codec import { Encode }
+from std.net.http import { Answer }
+from neko.parameters import { FieldFault }
+
+# An error found by Neko, or a reason with only a status. As JSON it is the body of the answer, unless
+# @Neko.on_problem writes another. It never describes the inside of the program.
+mod Problem do
+  pub struct
+    error: String,
+    @Json.json(skip: true)
+    status: Int = 500,
+    # "/orders/:order", or "" when no route was found.
+    @Json.json(skip: true)
+    route: String = "",
+    @Json.json(skip: true)
+    retry_after_s: Int? = nil,
+    @Json.json(omit_nil: true)
+    fields: [FieldFault]? = nil
+  derive Encode
+
+  pub fn response(status: Int, error: String) :: Response.Raw, do: written(status, %Problem{error: error})
+
+  pub fn written(status: Int, problem: Problem) :: Response.Raw do
+    %Response.Raw{Response.raw(Response.of(problem, status: status)) | problem: [%Problem{problem | status: status}]}
+  end
+
+  # The reason goes only to the log.
+  pub fn internal() :: Response.Raw, do: response(500, "internal")
+
+  pub fn not_found() :: Response.Raw, do: response(404, "not_found")
+
+  pub fn invalid(faults: [FieldFault]) :: Response.Raw do
+    written(422, %Problem{error: "invalid", fields: faults})
+  end
+
+  pub fn missing(place: String, name: String) :: Response.Raw do
+    invalid([%FieldFault{place: place, path: name, message: "is missing"}])
+  end
+
+  pub fn undecoded(place: String, name: String, message: String) :: Response.Raw do
+    invalid([%FieldFault{place: place, path: name, message: message}])
+  end
+
+  pub fn refused(why: Reason.Common) :: Response.Raw do
+    let name = Reason.name(why)
+
+    named(Reason.status(name), name)
+  end
+
+  pub fn too_many(seconds: Int) :: Response.Raw do
+    let refused = refused(:too_many)
+    let told = List.map(refused.problem, fn one -> %Problem{one | retry_after_s: seconds} end)
+
+    Response.with_header(%Response.Raw{refused | problem: told}, "retry-after", "#{seconds}")
+  end
+
+  pub fn refused(status: Int, why: e) :: Response.Raw do
+    let name = Reason.name(why)
+
+    if (Reason.error?(status)) do
+      named(status, name)
+    else
+      Log.error("the status #{status} of :#{name} is not from 400 to 599")
+      named(nil, name)
+    end
+  end
+
+  pub fn refused(given: Response(t), why: e) :: Response.Raw when t: Answer do
+    let name = Reason.name(why)
+    let raw = Response.raw(given, usual: 0)
+
+    if (Reason.error?(raw.status)) do
+      %Response.Raw{raw | reason: name}
+    else
+      Log.error("the answer of :#{name} has no status from 400 to 599")
+      named(nil, name)
+    end
+  end
+
+  # From 500 on the client does not get the name.
+  fn named(status: Int?, name: String) :: Response.Raw do
+    let shown = if (status == nil), do: internal(), else: response(status, Reason.outside(status, name))
+
+    %Response.Raw{shown | reason: name}
+  end
+end

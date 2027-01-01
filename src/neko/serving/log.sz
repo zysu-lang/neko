@@ -1,0 +1,10 @@
+from std.io import { Log as ProgramLog }
+
+# For the operator, never for a client. An error lost something or gave a 500; a warning may become one.
+mod Log do
+  pub fn info(text: String) :: :ok, do: ProgramLog.info("neko: " <> text)
+
+  pub fn warning(text: String) :: :ok, do: ProgramLog.warning("neko: " <> text)
+
+  pub fn error(text: String) :: :ok, do: ProgramLog.error("neko: " <> text)
+end

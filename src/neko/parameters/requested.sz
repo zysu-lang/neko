@@ -1,0 +1,9 @@
+from neko import { Request }
+
+protocol Requested do
+  fn from_request(type self, request: Request) :: self
+end
+
+impl Requested, for: Request do
+  pub fn from_request(type self, request), do: request
+end

@@ -1,0 +1,13 @@
+from neko import { Neko }
+from std.codec import { Decode, Encode }
+
+# A user before it has a number.
+mod CreateUser do
+  @Neko.example(%{name: "Ana", age: 30})
+  pub struct @Neko.rule(min_length: 2, max_length: 80)
+    name: String,
+    # In years.
+    @Neko.rule(min: 0, max: 150)
+    age: Int = 18
+  derive Encode, Decode
+end

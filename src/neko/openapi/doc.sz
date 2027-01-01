@@ -1,0 +1,35 @@
+from neko.schemas import { Node, Schema }
+
+mod Doc do
+  pub fn operation(doc: String) :: [{String, Node}] do
+    let first = sentence(doc)
+    let summary = {"summary", Schema.text(without_dot(first))}
+
+    cond do
+      doc == "" -> []
+      first == plain(doc) -> [summary]
+      true -> [summary, {"description", Schema.text(doc)}]
+    end
+  end
+
+  fn plain(doc: String) :: String, do: String.join(String.lines(doc), " ")
+
+  fn sentence(doc: String) :: String do
+    let paragraph = case String.split_once(doc, "\n\n") do
+      nil -> plain(doc)
+      {start, _} -> plain(start)
+    end
+
+    case String.split_once(paragraph, ". ") do
+      nil -> paragraph
+      {start, _} -> start <> "."
+    end
+  end
+
+  fn without_dot(text: String) :: String do
+    case String.strip_suffix(text, ".") do
+      nil -> text
+      bare -> bare
+    end
+  end
+end

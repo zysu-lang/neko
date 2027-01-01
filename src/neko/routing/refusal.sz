@@ -1,0 +1,32 @@
+from neko.schemas import { Shape }
+
+mod Refusal do
+  # The status is nil when it depends on the value of the reason.
+  pub struct Answer do
+    name: String
+    status: Int?
+    example: String = ""
+  end
+
+  pub struct
+    answers: [Answer],
+    owner: String = "",
+    body: Shape? = nil,
+    samples: [Sample] = []
+
+  # `given` has the answers to the reasons without a value. A reason that is missing there has one.
+  pub fn of(shape: Shape, given: [Answer], body: Shape?) :: Refusal do
+    let names = List.map(given, fn one -> one.name end)
+    let others = List.flat_map(Shape.reasons(shape), fn reason ->
+      let {name, alone} = reason
+
+      if (List.member?(names, name)), do: [], else: [unanswered(name, alone)]
+    end)
+
+    %Refusal{answers: given ++ others, body: body}
+  end
+
+  fn unanswered(name: String, alone: Bool) :: Answer do
+    %Answer{name: copy name, status: if (alone), do: Reason.status(name), else: nil}
+  end
+end

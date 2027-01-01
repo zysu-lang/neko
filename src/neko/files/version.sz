@@ -1,0 +1,113 @@
+from neko import { Request }
+from std.net.http import { Http }
+
+# Conditional and range requests for a file (RFC 9110, 13 and 14). std does it only for bodies in memory.
+mod Version do
+  # {:part, first, past}: `past` is not included.
+  pub type Asked = :not_modified | :failed | :unsatisfiable | :whole | {:part, Int, Int}
+
+  pub struct
+    tag: String,
+    modified: Int,
+    size: Int
+
+  pub fn of(modified_ns: Int, size: Int) :: Version do
+    %Version{tag: "\"#{modified_ns}-#{size}\"", modified: modified_ns / 1000000000, size: size}
+  end
+
+  # In the order of RFC 9110, 13.2.2.
+  pub fn asked(version: Version, request: Request) :: Asked do
+    cond do
+      changed?(version, request) -> :failed
+      known?(version, request) -> :not_modified
+      request.method != "GET" or not of_this?(version, request) -> :whole
+      true -> range(Request.find(request.headers, "range"), version.size)
+    end
+  end
+
+  fn changed?(version: Version, request: Request) :: Bool do
+    let date = date(request, "if-unmodified-since")
+
+    case tags(request.headers, "if-match") do
+      [] -> date != nil and version.modified > date
+      tags -> not List.any?(tags, fn tag -> tag == "*" or tag == version.tag end)
+    end
+  end
+
+  # A weak match is enough for a 304.
+  fn known?(version: Version, request: Request) :: Bool do
+    let date = date(request, "if-modified-since")
+
+    case tags(request.headers, "if-none-match") do
+      [] -> date != nil and version.modified <= date
+      _ -> has?(request.headers, version.tag)
+    end
+  end
+
+  pub fn has?(headers: [{String, String}], own: String) :: Bool do
+    List.any?(tags(headers, "if-none-match"), fn tag -> tag == "*" or tag == own or tag == "W/" <> own end)
+  end
+
+  fn of_this?(version: Version, request: Request) :: Bool do
+    case Request.find(request.headers, "if-range") do
+      nil -> true
+      text -> String.trim(text) == version.tag or Http.parse_date(String.trim(text)) == version.modified
+    end
+  end
+
+  # Our tags have no comma, so a tag split here is never ours.
+  fn tags(headers: [{String, String}], name: String) :: [String] do
+    let lists = Http.values_named(headers, name, [])
+    let written = List.flat_map(lists, fn list -> List.map(String.split(list, ","), &String.trim/1) end)
+
+    List.filter(written, fn tag -> tag != "" end)
+  end
+
+  fn date(request: Request, name: String) :: Int? do
+    case Request.find(request.headers, name) do
+      nil -> nil
+      text -> Http.parse_date(text)
+    end
+  end
+
+  # Several ranges, or a malformed one, get the whole file.
+  fn range(asked: String?, size: Int) :: Asked do
+    let written = if (asked == nil), do: "", else: String.trim(asked)
+
+    if (not String.starts_with?(String.lower(written), "bytes=")) do
+      :whole
+    else
+      case String.split(String.trim(String.slice(written, 6, String.byte_size(written) - 6)), "-") do
+        ["", last] -> ending(number(last), size)
+        [first, ""] -> part(number(first), size - 1, size)
+        [first, last] -> part(number(first), number(last), size)
+        _ -> :whole
+      end
+    end
+  end
+
+  fn ending(count: Int?, size: Int) :: Asked do
+    cond do
+      count == nil -> :whole
+      count == 0 or size == 0 -> :unsatisfiable
+      true -> {:part, Int.max(0, size - count), size}
+    end
+  end
+
+  fn part(first: Int?, last: Int?, size: Int) :: Asked do
+    cond do
+      first == nil or last == nil -> :whole
+      first >= size -> :unsatisfiable
+      last < first -> :whole
+      true -> {:part, first, Int.min(last, size - 1) + 1}
+    end
+  end
+
+  fn number(digits: String) :: Int? do
+    cond do
+      digits == "" or List.any?(String.chars(digits), fn one -> not String.contains?("0123456789", one) end) -> nil
+      String.byte_size(digits) > 18 -> 1000000000000000000
+      true -> String.to_int(digits)
+    end
+  end
+end

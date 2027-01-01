@@ -1,0 +1,51 @@
+mod FileType do
+  # Unknown types are application/octet-stream, which a browser downloads.
+  pub fn of(name: String) :: String do
+    let ending = case String.last_index_of(name, ".") do
+      nil -> ""
+      at -> String.lower(String.slice(name, at + 1, String.byte_size(name) - at - 1))
+    end
+
+    case ending do
+      "html" -> "text/html; charset=utf-8"
+      "htm" -> "text/html; charset=utf-8"
+      "css" -> "text/css; charset=utf-8"
+      "js" -> "text/javascript; charset=utf-8"
+      "mjs" -> "text/javascript; charset=utf-8"
+      "txt" -> "text/plain; charset=utf-8"
+      "md" -> "text/markdown; charset=utf-8"
+      "csv" -> "text/csv; charset=utf-8"
+      "vtt" -> "text/vtt; charset=utf-8"
+      "ics" -> "text/calendar; charset=utf-8"
+      "json" -> "application/json"
+      "map" -> "application/json"
+      "webmanifest" -> "application/manifest+json"
+      "xml" -> "application/xml"
+      "rss" -> "application/rss+xml"
+      "atom" -> "application/atom+xml"
+      "svg" -> "image/svg+xml"
+      "png" -> "image/png"
+      "jpg" -> "image/jpeg"
+      "jpeg" -> "image/jpeg"
+      "gif" -> "image/gif"
+      "webp" -> "image/webp"
+      "avif" -> "image/avif"
+      "ico" -> "image/vnd.microsoft.icon"
+      "woff" -> "font/woff"
+      "woff2" -> "font/woff2"
+      "ttf" -> "font/ttf"
+      "otf" -> "font/otf"
+      "mp4" -> "video/mp4"
+      "webm" -> "video/webm"
+      "mp3" -> "audio/mpeg"
+      "m4a" -> "audio/mp4"
+      "wav" -> "audio/wav"
+      "ogg" -> "audio/ogg"
+      "pdf" -> "application/pdf"
+      "wasm" -> "application/wasm"
+      "zip" -> "application/zip"
+      "gz" -> "application/gzip"
+      _ -> "application/octet-stream"
+    end
+  end
+end

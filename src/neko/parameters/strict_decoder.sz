@@ -1,0 +1,243 @@
+from std.text import { Json, JsonDecoder }
+from std.codec import { Decode, Decoder, DecodeError }
+
+# Decodes JSON, and refuses the first field that the type does not have. `ignored` applies to every record.
+mod StrictDecoder do
+  pub struct
+    inner: JsonDecoder,
+    ignored: [String],
+    # The key with the name of the alternative, when its record comes next.
+    tag: String? = nil,
+    open: [String?] = []
+
+  pub fn decoded(type t, bytes: Binary, ignored: [String]) :: Result(t, DecodeError) when t: Decode do
+    case Binary.to_string(bytes) do
+      # Gives the error for invalid UTF-8.
+      nil -> Json.decode(t, bytes)
+
+      text -> of_text(t, text, ignored)
+    end
+  end
+
+  fn of_text(type t, text: String, ignored: [String]) :: Result(t, DecodeError) when t: Decode do
+    var decoder = %StrictDecoder{inner: JsonDecoder.new(text), ignored: ignored}
+    let read: Result(t, DecodeError) = Decode.decode(&decoder)
+
+    case read do
+      {:ok, value} ->
+        var inner = decoder.inner
+
+        if (JsonDecoder.ended?(&inner)), do: {:ok, value}, else: {:error, JsonDecoder.syntax(inner, :text_after_value)}
+
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  pub fn known?(d: StrictDecoder, key: String) :: Bool do
+    let tag = case d.open do
+      [first | _] -> first
+      [] -> nil
+    end
+
+    List.member?(d.ignored, key) or (tag != nil and tag == key)
+  end
+end
+
+# A field cannot be lent, so each function takes `inner` out and puts it back.
+impl Decoder, for: StrictDecoder do
+  annotations struct_note: Json.StructOptions, type_note: Json.UnionOptions,
+              field_note: Json.FieldOptions, variant_note: Json.VariantOptions
+
+  compile fn field_key(record, field, note), do: if (note.skip), do: nil, else: Json.wire_name(record, field, note)
+
+  compile fn variant_key(union, variant, note), do: Json.variant_name(union, variant, note)
+
+  fn null?(inout d) do
+    var inner = d.inner
+    let read = Decoder.null?(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn bool(inout d) do
+    var inner = d.inner
+    let read = Decoder.bool(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn int(inout d) do
+    var inner = d.inner
+    let read = Decoder.int(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn uint64(inout d) do
+    var inner = d.inner
+    let read = Decoder.uint64(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn float(inout d) do
+    var inner = d.inner
+    let read = Decoder.float(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn string(inout d) do
+    var inner = d.inner
+    let read = Decoder.string(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn binary(inout d) do
+    var inner = d.inner
+    let read = Decoder.binary(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn begin_list(inout d) do
+    var inner = d.inner
+    let read = Decoder.begin_list(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn next_element(inout d) do
+    var inner = d.inner
+    let read = Decoder.next_element(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn begin_map(inout d) do
+    var inner = d.inner
+    let read = Decoder.begin_map(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn next_key(inout d) do
+    var inner = d.inner
+    let read = Decoder.next_key(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn begin_record(inout d, name, note) do
+    d.open = [d.tag | d.open]
+    d.tag = nil
+    var inner = d.inner
+    let read = Decoder.begin_record(&inner, name, note)
+
+    d.inner = inner
+    read
+  end
+
+  fn next_field(inout d) do
+    var inner = d.inner
+    let read = Decoder.next_field(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn key_length(d), do: Decoder.key_length(d.inner)
+
+  fn key_equals?(d, key), do: Decoder.key_equals?(d.inner, key)
+
+  fn key_text(d), do: Decoder.key_text(d.inner)
+
+  fn skip_value(inout d) do
+    let key = Decoder.key_text(d.inner)
+
+    if (StrictDecoder.known?(d, key)) do
+      var inner = d.inner
+      let read = Decoder.skip_value(&inner)
+
+      d.inner = inner
+      read
+    else
+      {:error, DecodeError.under(Decoder.error_for(d.inner, :unknown_key), {:field, copy key})}
+    end
+  end
+
+  fn end_record(inout d) do
+    d.open = List.drop(d.open, 1)
+    var inner = d.inner
+    let read = Decoder.end_record(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn begin_variant(inout d, union, note) do
+    var inner = d.inner
+    let read = Decoder.begin_variant(&inner, union, note)
+
+    d.inner = inner
+    read
+  end
+
+  fn payload(inout d, shape, payloads, note) do
+    case shape do
+      :record -> d.tag = Json.tag_name(note)
+      _ -> d.tag = nil
+    end
+    var inner = d.inner
+    let read = Decoder.payload(&inner, shape, payloads, note)
+
+    d.inner = inner
+    read
+  end
+
+  fn end_variant(inout d, shape, note) do
+    # A record with its own Decode never took it.
+    d.tag = nil
+    var inner = d.inner
+    let read = Decoder.end_variant(&inner, shape, note)
+
+    d.inner = inner
+    read
+  end
+
+  fn begin_enum(inout d, union, note) do
+    var inner = d.inner
+    let read = Decoder.begin_enum(&inner, union, note)
+
+    d.inner = inner
+    read
+  end
+
+  fn kind(d), do: Decoder.kind(d.inner)
+
+  fn number_text(inout d) do
+    var inner = d.inner
+    let read = Decoder.number_text(&inner)
+
+    d.inner = inner
+    read
+  end
+
+  fn uncommon?(d), do: Decoder.uncommon?(d.inner)
+
+  fn error(d, message), do: Decoder.error(d.inner, message)
+
+  fn error_for(d, reason), do: Decoder.error_for(d.inner, reason)
+end

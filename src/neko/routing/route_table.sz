@@ -1,0 +1,26 @@
+mod RouteTable do
+  pub fn sorted(routes: [Route]) :: [Route], do: List.sort(routes, fn a, b -> before?(a, b) end)
+
+  fn before?(a: Route, b: Route) :: Bool do
+    if (a.path == b.path), do: String.before?(a.method, b.method), else: String.before?(a.path, b.path)
+  end
+
+  pub fn text(routes: [Route]) :: String do
+    let methods = width(routes, fn route -> route.method end)
+    let paths = width(routes, &path/1)
+    let lines = List.map(routes, fn route ->
+      String.pad_end(route.method, methods, " ") <> "  " <> String.pad_end(path(route), paths, " ") <> "  " <>
+        Route.owner(route)
+    end)
+
+    String.join(lines, "\n")
+  end
+
+  fn path(route: Route) :: String do
+    if (Route.folder(route) == nil), do: route.path, else: String.slice(route.path, 0, String.byte_size(route.path) - 4)
+  end
+
+  fn width(routes: [Route], column: (Route) -> String) :: Int do
+    List.reduce(routes, 0, fn route, widest -> Int.max(widest, String.length(column(route))) end)
+  end
+end

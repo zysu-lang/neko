@@ -1,0 +1,71 @@
+from neko import { Response }
+from std.io import { BinarySource }
+from std.form import { Form, FormError, FormLimits, FormPart }
+from std.net.http import { Http, HttpBodySource, HttpExchange }
+
+protocol BodySource do
+  fn read(source: self, limit: Int) :: {Result(Binary, Int), self}
+
+  fn form(
+    source: self,
+    content_type: String,
+    limits: FormLimits,
+    place: (FormPart) -> Form.Place
+  ) :: {Result([Form.Field], FormError), self}
+
+  # Answers in place of a process that never will (see Middleware).
+  fn give_up(source: self, response: Response.Raw) :: :ok
+end
+
+# An HttpExchange is large, and copies on the stack would stay with every idle connection. In a list of one it is only
+# a pointer.
+mod Arriving do
+  pub struct held: [HttpExchange]
+
+  pub fn of(sink exchange: HttpExchange) :: Arriving, do: %Arriving{held: [exchange]}
+end
+
+impl BodySource, for: Arriving do
+  pub fn read(source, limit) do
+    case source.held do
+      [exchange | _] ->
+        case Http.read_body(exchange, limit) do
+          {:ok, bytes, next} -> {{:ok, bytes}, Arriving.of(next)}
+          {:error, status, next} -> {{:error, status}, Arriving.of(next)}
+        end
+
+      [] -> {{:error, 400}, source}
+    end
+  end
+
+  pub fn form(source, content_type, limits, place) do
+    case source.held do
+      [exchange | _] ->
+        var arriving = HttpBodySource.new(copy exchange)
+        let read = Form.read(&arriving, content_type, limits, place)
+
+        {read, Arriving.of(arriving.exchange)}
+
+      [] -> {{:error, :not_a_form}, source}
+    end
+  end
+
+  pub fn give_up(source, response) do
+    case source.held do
+      [exchange | _] -> Http.respond_last(exchange, response.status, response.headers, response.body)
+      [] -> :ok
+    end
+  end
+end
+
+impl BodySource, for: Binary do
+  pub fn read(source, limit), do: {if (Binary.size(source) > limit), do: {:error, 413}, else: {:ok, source}, source}
+
+  pub fn form(source, content_type, limits, place) do
+    var arriving = BinarySource.new(copy source)
+
+    {Form.read(&arriving, content_type, limits, place), source}
+  end
+
+  pub fn give_up(source, response), do: :ok
+end

@@ -1,0 +1,50 @@
+from zypg import { Zypg }
+from neko import { Neko, Output }
+
+@Neko.router(prefix: "/orders", tag: "Orders")
+mod Orders do
+  # The orders of who sends the request.
+  @Neko.get("/")
+  pub fn mine(@Neko.depends(Session.current) session: Session, @Neko.depends(Database.traced) db: Zypg) :: [Order] do
+    Database.done(Zypg.query(db, Order, %OrdersOf{owner: session.user.id}))
+  end
+
+  # All of them, for a spreadsheet. Rows go out as they arrive, so memory stays small. If the database fails midway
+  # the answer is cut, and the client sees that it is incomplete.
+  @Neko.stream("/all.csv", type: "text/csv")
+  pub fn all(
+    @Neko.depends(Session.current) _session: Session,
+    @Neko.depends(Database.traced) db: Zypg,
+    @Neko.query least: Int = 1,
+    @Neko.output out: Output
+  ) :: Output do
+    let head = Output.write(out, "owner,item,count\r\n")
+
+    Database.done(Zypg.query_fold(db, Order, %AllOrders{least: least}, head, fn order, out ->
+      Output.write(out, line(order))
+    end))
+  end
+
+  # Quotes a text for CSV (RFC 4180).
+  fn line(order: Order) :: String do
+    "#{order.owner},\"#{String.replace(order.item, "\"", "\"\"")}\",#{order.count}\r\n"
+  end
+
+  # Orders something, when there is enough of it.
+  @Neko.post("/", status: 201)
+  pub fn create(
+    @Neko.body order: CreateOrder,
+    @Neko.depends(Session.current) session: Session,
+    @Neko.depends(Database.transaction) db: Zypg
+  ) :: {:ok, Order} | {:error, :out_of_stock} do
+    let taken = Database.done(Zypg.execute(db, %TakeStock{item: order.item, count: order.count}))
+
+    if (taken == 0) do
+      {:error, :out_of_stock}
+    else
+      let added = %AddOrder{owner: session.user.id, item: order.item, count: order.count}
+
+      {:ok, Database.done(Zypg.query_one(db, Order, added))}
+    end
+  end
+end

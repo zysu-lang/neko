@@ -1,0 +1,11 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+
+# Changes no row when there is not enough. The server serializes two at the same time.
+mod TakeStock do
+  @Zypg.query("update stock set count = count - :count where item = :item and count >= :count")
+  pub struct
+    item: String,
+    count: Int
+  derive Encode
+end

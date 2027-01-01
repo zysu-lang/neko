@@ -1,0 +1,41 @@
+from neko.security import { Challenge }
+from neko.routing import { Problem, Route }
+from neko import { Inside, Request, Response }
+
+# If-Match (RFC 9110, 13.1.1). Only a route that reads the header knows its versions. For the others no tag matches,
+# so a client never overwrites another version by accident.
+mod Precondition do
+  # The request stops after every check that could refuse it, and before the function runs (13.2.1).
+  pub type Stop = :never | :at_the_body | {:after, String}
+
+  # nil when nothing else could refuse it.
+  pub fn judged(route: Route, request: Request) :: Request? do
+    cond do
+      not failed?(route, request) -> request
+
+      Route.has_body?(route) -> stopping(request, :at_the_body)
+
+      Challenge.missing?(route.seen, request.headers) -> request
+
+      true ->
+        case Route.last_check(route) do
+          nil -> nil
+          name -> stopping(request, {:after, name})
+        end
+    end
+  end
+
+  fn stopping(request: Request, stop: Stop) :: Request do
+    %Request{request | inside: [%Inside{Inside.of(request) | stop: stop}]}
+  end
+
+  fn failed?(route: Route, request: Request) :: Bool do
+    let tag = Request.find(request.headers, "if-match")
+    let read = List.any?(route.seen, fn one -> one.place == "header" and String.lower(one.name) == "if-match" end)
+
+    # Files check their own version.
+    tag != nil and tag != "*" and not read and Route.folder(route) == nil
+  end
+
+  pub fn response() :: Response.Raw, do: Problem.response(412, "precondition_failed")
+end

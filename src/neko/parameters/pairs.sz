@@ -1,0 +1,34 @@
+mod Pairs do
+  pub type Pair = {String, String}
+
+  pub fn query(text: String) :: Result([Pair], :bad_escape) do
+    let parts = List.filter(String.split(text, "&"), fn part -> part != "" end)
+
+    query(parts, [])
+  end
+
+  fn query(parts: [String], sink found: [Pair]) :: Result([Pair], :bad_escape) do
+    case parts do
+      [] -> {:ok, List.reverse(found)}
+
+      [part | rest] ->
+        let {name, value} = cut(part)
+
+        with {:ok, plain} <- Percent.form_decoded(name), {:ok, content} <- Percent.form_decoded(value) do
+          query(rest, [{plain, content} | found])
+        end
+    end
+  end
+
+  # Cookies have no escapes.
+  pub fn cookies(header: String) :: [Pair] do
+    List.map(String.split(header, ";"), fn part -> cut(String.trim(part)) end)
+  end
+
+  fn cut(part: String) :: Pair do
+    case String.split_once(part, "=") do
+      nil -> {part, ""}
+      pair -> pair
+    end
+  end
+end

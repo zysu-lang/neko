@@ -1,0 +1,37 @@
+from std.os import { Random }
+
+# Which requests have their bodies logged. Any function that takes a Bodies.Answered works too. It is asked after the
+# answer went out.
+mod Bodies do
+  pub struct Answered do
+    method: String
+    route: String
+    status: Int
+    reason: String?
+    took_ms: Int
+    recorded: Bool
+  end
+
+  pub type When = (Answered) -> Bool
+
+  pub fn recorded() :: When, do: fn one -> one.recorded end
+
+  pub fn all() :: When, do: fn _ -> true end
+
+  pub fn errors() :: When, do: fn one -> one.status >= 500 end
+
+  pub fn share(few: Int, of: Int = 100) :: When do
+    fn _ ->
+      case Random.bytes(4) do
+        nil -> false
+
+        bytes ->
+          let number = List.reduce(List.range(0, 4), 0, fn at, made ->
+            made * 256 + UInt8.to_int(Binary.at(bytes, at))
+          end)
+
+          Int.modulo(number, Int.max(1, of)) < few
+      end
+    end
+  end
+end

@@ -1,0 +1,11 @@
+from neko import { Neko }
+
+@Neko.app(title: "Hello", routers: [Main])
+mod Main do
+  @Neko.get("/hello/:name")
+  pub fn hello(name: String, @Neko.query loud: Bool = false) :: String do
+    if (loud), do: "HELLO, #{String.upper(name)}!", else: "Hello, #{name}!"
+  end
+
+  pub fn main(args: [String]) :: :ok, do: Neko.run(Main, port: 8080)
+end

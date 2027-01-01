@@ -1,0 +1,21 @@
+from std.codec import { Encode, Encoder }
+
+# An event with a name and an id. The browser returns the last id in last-event-id when it reconnects. Neither may
+# have a line break.
+mod Event do
+  pub struct Event(t) do
+    data: t
+    id: String = ""
+    name: String = ""
+  end
+end
+
+impl Encode, for: Event(t) when t: Encode do
+  pub fn encode(value, inout e) do
+    Encoder.begin_list(&e, 3)
+    if (Encoder.element(&e, 0)), do: Encoder.string(&e, value.id), else: :ok
+    if (Encoder.element(&e, 1)), do: Encoder.string(&e, value.name), else: :ok
+    if (Encoder.element(&e, 2)), do: Encode.encode(value.data, &e), else: :ok
+    Encoder.end_list(&e, 3)
+  end
+end

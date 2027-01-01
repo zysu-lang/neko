@@ -1,0 +1,12 @@
+from std.codec import { Decode, Encode }
+
+# Times are in seconds since 1970.
+mod KeptSession do
+  # `id` is the SHA-256 of the token, so reading the store does not let anybody in. `who` is JSON.
+  pub struct
+    id: String,
+    who: String,
+    begun_at: Int,
+    seen_at: Int
+  derive Encode, Decode
+end

@@ -1,0 +1,125 @@
+from std.text import { Json }
+from std.os import { Mailbox }
+from neko.serving import { Log }
+from std.codec import { Encode }
+from neko.schemas import { Shape }
+from std.net.http import { EventStream, Http, HttpExchange }
+
+protocol Address do
+  fn open(type self) :: {self, Page.Next}
+
+  fn shape(type self) :: Shape
+end
+
+impl Address, for: Pid(t) when t: Encode do
+  pub fn open(type self) do
+    let box: Mailbox(t) = Mailbox.open()
+    let named = Page.named?(Shape.of(t))
+
+    {Mailbox.pid(box), fn ms -> Page.taken(box, ms, named) end}
+  end
+
+  pub fn shape(type self), do: Page.shape(t)
+end
+
+# @Neko.events. The connection process waits for messages and writes them. The address lives until the page leaves, so
+# a process may monitor it.
+mod Page do
+  pub type Told = {:event, String, String, String} | :nothing
+
+  pub type Next = (Int) -> Told
+
+  # Keeps proxies from closing an idle connection, and finds clients that vanished.
+  fn quiet_ms() :: Int, do: 15000
+
+  # The mailbox takes only program messages, so the page and the shutdown are polled.
+  fn look_ms() :: Int, do: 1000
+
+  pub fn taken(box: Mailbox(t), ms: Int, named: Bool) :: Told when t: Encode do
+    case Mailbox.take(box, ms) do
+      :empty -> :nothing
+
+      {:value, value} ->
+        case Json.encode(value) do
+          {:ok, text} when named -> event(text)
+
+          {:ok, text} -> {:event, text, "", ""}
+
+          {:error, why} ->
+            Log.error("an event was not sent: #{why}")
+            taken(box, ms, named)
+        end
+    end
+  end
+
+  fn event(text: String) :: Told do
+    let named_at = text_end(text, 2) + 1
+    let data_at = text_end(text, named_at + 1) + 1
+
+    case {Json.decode(String, part(text, 1, named_at - 1)), Json.decode(String, part(text, named_at, data_at - 1))} do
+      {{:ok, id}, {:ok, name}} -> {:event, part(text, data_at, String.byte_size(text) - 1), name, id}
+      _ -> :nothing
+    end
+  end
+
+  fn part(text: String, from_at: Int, to_at: Int) :: String, do: String.slice(text, from_at, to_at - from_at)
+
+  fn text_end(text: String, at: Int) :: Int do
+    case String.byte_at(text, at) do
+      34 -> at + 1
+      92 -> text_end(text, at + 2)
+      _ -> text_end(text, at + 1)
+    end
+  end
+
+  pub fn shape(type t) :: Shape do
+    let shape = Shape.of(t)
+
+    if (named?(shape)), do: Shape.field(shape, "data"), else: shape
+  end
+
+  pub fn named?(shape: Shape) :: Bool do
+    case shape.name do
+      {:named, full} -> String.starts_with?(full, "neko.Event(")
+      _ -> false
+    end
+  end
+
+  # Ends when the page leaves or the server stops. A browser reconnects by itself.
+  pub fn told(exchange: HttpExchange, headers: [{String, String}], next: Next) :: HttpExchange do
+    let begun = EventStream.start(exchange, fields: List.filter(headers, fn header -> not of_stream?(header) end))
+
+    if (Http.method(exchange) == "HEAD") do
+      Http.finish(begun)
+    else
+      # A half-closed HTTP/1.1 client counts as gone. An EventSource never does it.
+      let gone: Mailbox(Bool) = Mailbox.open()
+
+      Http.on_leaving(begun, Mailbox.pid(gone), true)
+      telling(begun, next, gone, 0)
+    end
+  end
+
+  fn of_stream?(header: {String, String}) :: Bool do
+    let {name, _} = header
+
+    List.member?(["content-type", "cache-control", "x-accel-buffering", "content-length"], String.lower(name))
+  end
+
+  fn telling(exchange: HttpExchange, next: Next, gone: Mailbox(Bool), quiet: Int) :: HttpExchange do
+    if (exchange.failed or Http.ending?(exchange) or Mailbox.take(gone, 0) != :empty) do
+      Http.finish(exchange)
+    else
+      case next(look_ms()) do
+        {:event, data, name, id} ->
+          telling(EventStream.write(exchange, data, event: name, id: id), next, gone, 0)
+
+        :nothing when quiet + look_ms() >= quiet_ms() ->
+          telling(EventStream.keep_alive(exchange), next, gone, 0)
+
+        :nothing ->
+          telling(exchange, next, gone, quiet + look_ms())
+      end
+    end
+  end
+end

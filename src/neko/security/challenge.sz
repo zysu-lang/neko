@@ -1,0 +1,106 @@
+from std.text import { Base64 }
+from neko.parameters import { Seen }
+from neko import { Request, Response }
+
+# Credentials of a request, and WWW-Authenticate for a 401 (RFC 9110, 11.6.1 and 15.5.2).
+mod Challenge do
+  pub type Scheme = :bearer | :basic
+
+  # Another scheme counts as :none, because a route may accept two.
+  pub type Given = :none | :wrong | {:text, String}
+
+  pub fn given(header: String?, scheme: Scheme?) :: Given do
+    if (header == nil) do
+      :none
+    else
+      case scheme do
+        nil -> {:text, copy header}
+        :bearer -> written(credentials(header, "bearer"))
+        :basic -> user(credentials(header, "basic"))
+      end
+    end
+  end
+
+  fn credentials(header: String, name: String) :: String? do
+    let {found, rest} = case String.split_once(header, " ") do
+      nil -> {copy header, ""}
+      pair -> pair
+    end
+
+    if (String.lower(found) == name), do: String.trim(rest), else: nil
+  end
+
+  fn written(credentials: String?) :: Given do
+    case credentials do
+      nil -> :none
+      "" -> :wrong
+      text -> {:text, text}
+    end
+  end
+
+  fn user(credentials: String?) :: Given do
+    if (credentials == nil) do
+      :none
+    else
+      let bytes = Base64.decode(credentials)
+      let text = if (bytes == nil), do: nil, else: Binary.to_string(bytes)
+
+      if (text != nil and String.contains?(text, ":")), do: {:text, text}, else: :wrong
+    end
+  end
+
+  pub fn missing?(seen: [Seen], headers: [{String, String}]) :: Bool do
+    List.any?(seen, fn one ->
+      let there = one.place != "credential" or not one.required or
+        case given(Request.find(headers, String.lower(one.name)), one.scheme) do
+          {:text, _} -> true
+          _ -> false
+        end
+
+      not there
+    end)
+  end
+
+  # One challenge for each credential of the route, unless the program wrote its own.
+  pub fn completed(response: Response.Raw, seen: [Seen], headers: [{String, String}], title: String) :: Response.Raw do
+    if (response.status != 401 or Response.has_header?(response, "www-authenticate")) do
+      response
+    else
+      let read = List.filter(Seen.merged(seen), fn one -> one.place == "credential" end)
+      let realm = realm(title)
+
+      # The header is required even when login is by cookie. No registered scheme describes that.
+      let found = if (read == []) do
+        ["Session " <> realm]
+      else
+        List.map(read, fn one -> text(one, headers, realm) end)
+      end
+
+      List.reduce(found, response, fn one, done -> Response.with_header(done, "www-authenticate", one) end)
+    end
+  end
+
+  # IANA has no scheme for a key in its own header. ApiKey is the OpenAPI name.
+  fn text(credential: Seen, headers: [{String, String}], realm: String) :: String do
+    case credential.scheme do
+      nil -> "ApiKey #{realm}, in=\"header\", name=\"#{credential.name}\""
+      :basic -> "Basic #{realm}, charset=\"UTF-8\""
+      :bearer -> "Bearer #{realm}" <> refused(given(Request.find(headers, "authorization"), :bearer))
+    end
+  end
+
+  # RFC 6750, 3.1: an error only when a token was sent.
+  fn refused(token: Given) :: String, do: if (token == :none), do: "", else: ", error=\"invalid_token\""
+
+  fn realm(title: String) :: String do
+    let name = String.trim(String.concat(List.filter(String.chars(title), &plain?/1)))
+
+    "realm=\"#{if (name == ""), do: "app", else: name}\""
+  end
+
+  fn plain?(character: String) :: Bool do
+    let byte = String.byte_at(character, 0)
+
+    byte >= 32 and byte < 127 and character != "\"" and character != "\\"
+  end
+end

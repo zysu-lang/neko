@@ -1,0 +1,140 @@
+from neko.serving import { Log }
+from std.crypto import { Sha256 }
+from std.os import { Clock, Random }
+from std.text import { Base64, Json }
+from std.codec import { Decode, Encode }
+from neko.sessions import { KeptSession, MemorySessions, SessionStore }
+
+# Login sessions. The browser has a random token, and the rest is in a store. The program decides who enters, and then
+# calls `start`.
+mod Sessions do
+  # A session ends `silent_s` after its last request, and `age_s` after it began.
+  pub struct Sessions(s) do
+    store: s
+    silent_s: Int
+    age_s: Int
+  end
+
+  # The store did not answer. The log says why.
+  pub type Away = {:error, :sessions_away}
+
+  pub fn in_memory(silent_s: Int = 1800, age_s: Int = 28800) :: Sessions(MemorySessions) do
+    in_store(MemorySessions.open(), silent_s: silent_s, age_s: age_s)
+  end
+
+  pub fn in_store(store: s, silent_s: Int = 1800, age_s: Int = 28800) :: Sessions(s) when s: SessionStore do
+    %Sessions{store: store, silent_s: silent_s, age_s: age_s}
+  end
+
+  pub fn close(sessions: Sessions(MemorySessions)) :: :ok do
+    let _ = MemorySessions.told(sessions.store, :close)
+
+    :ok
+  end
+
+  # Always makes a new token, so one planted before the login is useless (session fixation). `instead_of` is the old
+  # token, which ends. Expired sessions of everybody are removed too.
+  pub fn start(
+    sessions: Sessions(s),
+    who: t,
+    instead_of: String? = nil
+  ) :: {:ok, String} | Away when s: SessionStore, t: Encode do
+    let now = Clock.now()
+
+    asked(with {:ok, token} <- chance(),
+               {:ok, text} <- Json.encode(who),
+               {:ok, _} <- removed(sessions, instead_of),
+               {:ok, _} <- SessionStore.remove_old(sessions.store, now - sessions.age_s, now - sessions.silent_s),
+               {:ok, _} <- SessionStore.add(
+                 sessions.store,
+                 %KeptSession{id: id(token), who: text, begun_at: now, seen_at: now}
+               ) do
+      {:ok, token}
+    end)
+  end
+
+  # :unauthorized for no token, an unknown one or an expired one.
+  pub fn find(
+    sessions: Sessions(s),
+    token: String?,
+    type t
+  ) :: {:ok, t} | {:error, :unauthorized | :sessions_away} when s: SessionStore, t: Decode do
+    if (token == nil) do
+      {:error, :unauthorized}
+    else
+      case asked(SessionStore.find(sessions.store, id(token))) do
+        {:ok, nil} -> {:error, :unauthorized}
+        {:ok, session} -> used(sessions, session, t)
+        {:error, _} -> {:error, :sessions_away}
+      end
+    end
+  end
+
+  # The logout. Remove the cookie with Response.without_cookie. On :sessions_away the session may still exist.
+  pub fn stop(sessions: Sessions(s), token: String?) :: :ok | Away when s: SessionStore do
+    ended(asked(removed(sessions, token)))
+  end
+
+  # Ends every session of a person, as after a password change. `who` is what `start` got.
+  pub fn stop_all(sessions: Sessions(s), who: t) :: :ok | Away when s: SessionStore, t: Encode do
+    ended(asked(with {:ok, text} <- Json.encode(who) do
+      SessionStore.remove_all(sessions.store, text)
+    end))
+  end
+
+  fn ended(done: Result(:ok, :sessions_away)) :: :ok | Away do
+    case done do
+      {:ok, _} -> :ok
+      {:error, _} -> {:error, :sessions_away}
+    end
+  end
+
+  fn asked(answer: Result(t, String)) :: Result(t, :sessions_away) do
+    case answer do
+      {:ok, value} ->
+        {:ok, value}
+
+      {:error, why} ->
+        Log.error("the sessions are away: #{why}")
+        {:error, :sessions_away}
+    end
+  end
+
+  fn chance() :: Result(String, String) do
+    case Random.bytes(32) do
+      nil -> {:error, "the system gave no chance"}
+      bytes -> {:ok, Base64.encode_url(bytes)}
+    end
+  end
+
+  fn id(token: String) :: String, do: Base64.encode_url(Sha256.digest(token))
+
+  fn removed(sessions: Sessions(s), token: String?) :: Result(:ok, String) when s: SessionStore do
+    if (token == nil), do: {:ok, :ok}, else: SessionStore.remove(sessions.store, id(token))
+  end
+
+  fn used(
+    sessions: Sessions(s),
+    session: KeptSession,
+    type t
+  ) :: {:ok, t} | {:error, :unauthorized | :sessions_away} when s: SessionStore, t: Decode do
+    let now = Clock.now()
+    let over = now >= session.begun_at + sessions.age_s or now >= session.seen_at + sessions.silent_s
+
+    case Json.decode(t, session.who) do
+      {:ok, who} when not over ->
+        noted(sessions, session, now)
+        {:ok, who}
+
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  # Not on every request, to spare the store. So a session may end up to a twentieth of `silent_s` early.
+  fn noted(sessions: Sessions(s), session: KeptSession, now: Int) :: :ok when s: SessionStore do
+    if (now - session.seen_at > sessions.silent_s / 20) do
+      let _ = asked(SessionStore.seen(sessions.store, session.id, now))
+    end
+    :ok
+  end
+end

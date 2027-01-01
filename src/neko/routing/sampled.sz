@@ -1,0 +1,31 @@
+from neko import { Response }
+from neko.schemas import { Shape }
+from std.net.http import { Answer }
+
+protocol Sampled do
+  fn said(answer: self) :: {Int, String}
+
+  fn body(type self) :: Shape?
+end
+
+impl Sampled, for: Int do
+  fn said(answer), do: {answer, ""}
+
+  fn body(type self), do: nil
+end
+
+impl Sampled, for: Response(t) when t: Answer do
+  fn said(answer) do
+    let raw = Response.raw(answer, usual: 0)
+
+    {raw.status, Response.body_text(raw)}
+  end
+
+  fn body(type self), do: Shape.answered(Shape.of(t), Answer.kind(t))
+end
+
+impl Sampled, for: :none do
+  fn said(_answer), do: {0, ""}
+
+  fn body(type self), do: nil
+end

@@ -1,0 +1,397 @@
+from std.os import { Clock }
+from std.text import { Json }
+from neko.tracing import { Tracing }
+from neko.schemas import { Book, Shape }
+from neko.serving import { Dispatch, Log }
+from neko.routing import { Problem, Route }
+from neko import { Request, Response }
+from otel import { CutText, Span, SpanLog, TraceContext }
+
+# Logs each request after its answer went out: one line, and optionally both bodies.
+mod Watching do
+  pub struct
+    watch: Watch,
+    parts: %{String => Book.Part},
+    sights: Naming.Sights,
+    routes: %{String => Route}
+
+  fn most_read() :: Int, do: 262144
+
+  pub fn of(watch: Watch, routes: [Route]) :: Watching do
+    let wanted = if (watch.bodies == nil), do: [], else: List.filter(routes, fn one -> one.recorded end)
+    let shapes = List.flat_map(wanted, fn route -> shapes_of(route) end)
+    let parts = List.flat_map(shapes, fn shape -> shape.parts end)
+
+    %Watching{
+      watch: watch,
+      parts: Map.from_pairs(List.map(parts, fn part -> {Shape.full(part), part} end)),
+      sights: Naming.sights(shapes),
+      routes: Map.from_pairs(List.map(wanted, fn route -> {"#{route.method} #{route.path}", route} end))
+    }
+  end
+
+  pub fn fault(watch: Watch?, trace: Tracing.Teller?) :: String? do
+    case {watch, trace} do
+      {nil, _} -> nil
+      {_, nil} -> "watch: needs trace:, which says where the lines go"
+      {_, teller} when teller != nil and teller.receiver.lines == [] -> "watch: needs logs: in the settings of Otel"
+      {one, teller} when one != nil and teller != nil -> Watch.fault(one, teller)
+      _ -> nil
+    end
+  end
+
+  fn shapes_of(route: Route) :: [Shape] do
+    let bodies = List.filter(route.seen, fn one -> one.place == "body" and not one.raw end)
+    let gives = route.gives
+
+    List.map(bodies, fn one -> one.shape end) ++ (if (gives == nil), do: [], else: [gives]) ++
+      List.flat_map(route.refusals, fn one ->
+        let body = one.body
+
+        if (body == nil), do: [], else: [body]
+      end)
+  end
+
+  pub fn warned(watching: [Watching]) :: :ok do
+    let strict = List.filter(watching, fn one -> one.watch.unmarked == :hidden end)
+    let texts = List.uniq(List.flat_map(strict, fn one -> Naming.texts(Map.values(one.parts), one.sights) end))
+
+    if (texts != []) do
+      Log.info(
+        "unmarked: :hidden keeps these texts out of the log: #{String.join(texts, ", ")}. Write @seen(:shown) " <>
+          "on the ones that may be there"
+      )
+    end
+    let found = List.uniq(List.flat_map(watching, fn one -> Naming.unmarked(Map.values(one.parts), one.sights) end))
+
+    if (found != []) do
+      Log.warning(
+        "nobody said whether the log may show these fields, so by their names they are hidden or masked: " <>
+          "#{String.join(found, ", ")}. Write `hidden`, or @seen(:secret), @seen(:personal) or @seen(:shown)"
+      )
+    else
+      :ok
+    end
+  end
+
+  pub fn keeps?(watching: [Watching], route: Route) :: Bool do
+    case watching do
+      [one | _] -> one.watch.bodies != nil and route.recorded
+      [] -> false
+    end
+  end
+
+  pub fn now() :: Int, do: Clock.monotonic_ns()
+
+  pub fn numbered(watching: [Watching], trace: [Tracing.Open], sink response: Response.Raw) :: Response.Raw do
+    case {watching, trace} do
+      {[one | _], [span | _]} ->
+        case one.watch.id_header do
+          nil -> response
+
+          name ->
+            let c = span.context
+            let value = if (String.lower(name) == "traceparent"), do: TraceContext.show(c), else: TraceContext.trace_id(c)
+
+            Response.with_header(response, name, value)
+        end
+
+      _ -> response
+    end
+  end
+
+  # `status` is the one that the client got, and `cut` says that the answer was not complete.
+  pub fn over(
+    watching: [Watching],
+    incoming: Dispatch.Incoming,
+    answered: Dispatch.Answer(s),
+    status: Int,
+    cut: Bool
+  ) :: :ok do
+    if (quiet?(answered, status, cut)) do
+      Tracing.dropped(answered.trace)
+    else
+      told(watching, incoming, answered, status, cut)
+      Tracing.answered(answered.trace, incoming.method, answered.route, status, cut)
+    end
+  end
+
+  fn quiet?(answered: Dispatch.Answer(s), status: Int, cut: Bool) :: Bool do
+    let most = answered.quiet_ms
+
+    most != nil and status < 500 and not cut and not List.any?(answered.passed, fn one -> one.broken end) and
+      Tracing.took_ms(answered.trace, answered.began) < most
+  end
+
+  fn told(
+    watching: [Watching],
+    incoming: Dispatch.Incoming,
+    answered: Dispatch.Answer(s),
+    status: Int,
+    cut: Bool
+  ) :: :ok do
+    case {watching, answered.trace} do
+      {[one | _], [span | _]} -> written(one, span, incoming, answered, status, cut)
+      _ -> :ok
+    end
+  end
+
+  fn written(
+    one: Watching,
+    span: Tracing.Open,
+    incoming: Dispatch.Incoming,
+    answered: Dispatch.Answer(s),
+    status: Int,
+    cut: Bool
+  ) :: :ok do
+    let took = now() - answered.began
+    let method = Tracing.known(incoming.method)
+    let place = if (answered.route == ""), do: "-", else: answered.route
+    let own = answered.response.reason
+    let reason = if (own == nil), do: found_name(answered.passed), else: own
+    let recorded = Span.sent?(span, status >= 500 or cut)
+    let known: [{String, Span.Value}] = [
+      {"http.request.method", {:text, method}},
+      {"http.route", {:text, place}},
+      {"http.response.status_code", {:int, status}}
+    ]
+    let more: [{String, Span.Value}] = [
+      {"neko.duration_us", {:int, took / 1000}},
+      {"http.response.body.size", {:int, Binary.size(answered.response.body)}}
+    ] ++ (if (reason == nil), do: [], else: [{"error.type", {:text, reason}}]) ++
+      (if (cut), do: [{"neko.cut", {:bool, true}}], else: [])
+    let named = if (reason == nil), do: "", else: " #{reason}"
+    let text = "#{method} #{place} #{status}#{named} #{took / 1000000} ms"
+
+    # Nothing here comes from the client, except the headers that the program chose.
+    SpanLog.known(span, if (status >= 500), do: :error, else: :info, "neko.request", text, known ++ more)
+    let asked = one.watch.bodies
+    let route = Map.get(one.routes, "#{if (method == "HEAD"), do: "GET", else: method} #{place}")
+
+    if (asked != nil and route != nil) do
+      let about = %Bodies.Answered{
+        method: method,
+        route: place,
+        status: status,
+        reason: reason,
+        took_ms: took / 1000000,
+        recorded: recorded
+      }
+
+      if (asked(about)), do: bodies(one, span, route, incoming, answered.passed, known), else: :ok
+    else
+      :ok
+    end
+  end
+
+  fn found_name(passed: [Passed]) :: String? do
+    case passed do
+      [%Passed{problem: [problem | _]} | _] -> problem.error
+      _ -> nil
+    end
+  end
+
+  fn bodies(
+    one: Watching,
+    span: Tracing.Open,
+    route: Route,
+    incoming: Dispatch.Incoming,
+    all: [Passed],
+    known: [{String, Span.Value}]
+  ) :: :ok do
+    let passed = case all do
+      [found | _] -> found
+      [] -> %Passed{}
+    end
+    let shown = List.flat_map(one.watch.headers, fn name ->
+      let small = String.lower(name)
+      let value = Request.find(incoming.headers, small)
+
+      if (value == nil), do: [], else: [{"http.request.header.#{small}", {:text, value}}]
+    end)
+    let kind = Request.find(incoming.headers, "content-type")
+    let length = Request.find(incoming.headers, "content-length")
+
+    case {passed.asked, length} do
+      {[], nil} -> :ok
+      {[], size} -> told_one(one, span, "request", {nil, size_of(size), kind}, known ++ shown)
+
+      {[bytes | _], _} ->
+        let text = if (refused?(passed)), do: nil, else: request(one, route, bytes)
+
+        if (Binary.size(bytes) > 0) do
+          told_one(one, span, "request", {text, Binary.size(bytes), kind}, known ++ shown)
+        else
+          :ok
+        end
+    end
+    case passed.given do
+      [response | _] ->
+        let written = Request.find(response.headers, "content-type")
+        let size = Binary.size(response.body)
+
+        if (size > 0 or response.goes_on) do
+          told_one(one, span, "response", {response_text(one, route, passed, response), size, written}, known)
+        else
+          :ok
+        end
+
+      [] -> :ok
+    end
+  end
+
+  fn size_of(written: String?) :: Int do
+    let read = if (written == nil), do: nil, else: String.to_int(written)
+
+    if (read == nil), do: 0, else: read
+  end
+
+  # Neko refused the request, so the body may not fit its type.
+  fn refused?(passed: Passed) :: Bool do
+    let own = case passed.given do
+      [response | _] -> response.reason
+      [] -> nil
+    end
+
+    own == nil and List.length(passed.problem) > 0
+  end
+
+  type Told = {Json.Value?, Int, String?}
+
+  fn told_one(one: Watching, span: Tracing.Open, side: String, body: Told, known: [{String, Span.Value}]) :: :ok do
+    let {value, size, kind} = body
+    let text = case value do
+      nil -> "not shown"
+
+      found ->
+        case Json.encode(found) do
+          {:ok, written} -> written
+          {:error, _} -> "not shown"
+        end
+    end
+    let most = one.watch.body_bytes
+    let cut = String.byte_size(text) > most
+    let whole = if (cut), do: CutText.within(text, most) <> " #cut", else: text
+    let more: [{String, Span.Value}] = [{"neko.body", {:text, side}}, {"neko.body.size", {:int, size}}] ++
+      (if (kind == nil), do: [], else: [{"neko.body.type", {:text, name_of(kind)}}]) ++
+        (if (cut), do: [{"neko.body.cut", {:bool, true}}], else: [])
+
+    SpanLog.known(span, :info, "neko.#{side}_body", "#{side} body #{whole}", known ++ more)
+  end
+
+  # The client may write anything here, so only known types are shown.
+  fn name_of(kind: String) :: String do
+    let first = case String.split_once(kind, ";") do
+      {name, _} -> String.trim(name)
+      nil -> String.trim(kind)
+    end
+
+    if (List.member?(kinds(), String.lower(first))), do: String.lower(first), else: "another"
+  end
+
+  fn kinds() :: [String] do
+    [
+      "application/json",
+      "application/problem+json",
+      "application/merge-patch+json",
+      "application/x-ndjson",
+      "application/x-www-form-urlencoded",
+      "multipart/form-data",
+      "application/octet-stream",
+      "application/xml",
+      "application/pdf",
+      "application/zip",
+      "text/plain",
+      "text/html",
+      "text/csv",
+      "text/xml",
+      "text/event-stream",
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp"
+    ]
+  end
+
+  fn read(bytes: Binary) :: Json.Value? do
+    if (Binary.size(bytes) > most_read()) do
+      nil
+    else
+      case Json.decode(Json.Value, bytes) do
+        {:ok, value} -> value
+        {:error, _} -> nil
+      end
+    end
+  end
+
+  fn request(one: Watching, route: Route, bytes: Binary) :: Json.Value? do
+    let seen = List.find(route.seen, fn param -> param.place == "body" end)
+
+    if (seen == nil or seen.raw) do
+      nil
+    else
+      let found = read(bytes)
+
+      if (found == nil), do: nil, else: Shown.whole(shown(one, "Decode"), seen.shape.name, found)
+    end
+  end
+
+  fn shown(one: Watching, way: String) :: Shown do
+    %Shown{
+      parts: one.parts,
+      sights: one.sights,
+      key: one.watch.key,
+      way: way,
+      strict: one.watch.unmarked == :hidden
+    }
+  end
+
+  fn response_text(one: Watching, route: Route, passed: Passed, response: Response.Raw) :: Json.Value? do
+    let shape = answered_shape(route, response)
+    let kind = Request.find(response.headers, "content-type")
+
+    case passed.problem do
+      [problem | _] -> problem_text(problem, WrittenPlace.names(route))
+
+      [] ->
+        let found = if (passed.broken or shape == nil or kind != "application/json"), do: nil, else: read(response.body)
+
+        if (found == nil or shape == nil), do: nil, else: Shown.whole(shown(one, "Encode"), shape.name, found)
+    end
+  end
+
+  fn answered_shape(route: Route, response: Response.Raw) :: Shape? do
+    let reason = response.reason
+
+    if (reason == nil) do
+      let gives = route.gives
+
+      case if (gives == nil), do: nil, else: gives.kind do
+        kind when kind != nil and kind.content == "application/json" -> gives
+        _ -> nil
+      end
+    else
+      let bodies = List.filter(route.refusals, fn one ->
+        one.body != nil and List.any?(one.answers, fn answer -> answer.name == reason end)
+      end)
+
+      case bodies do
+        [one | _] -> one.body
+        [] -> nil
+      end
+    end
+  end
+
+  # Without the messages, which may repeat what the client wrote.
+  fn problem_text(problem: Problem, names: [String]) :: Json.Value do
+    let given = problem.fields
+    let fields: [Json.Value] = List.map(if (given == nil), do: [], else: given, fn one ->
+      let known: Json.Value = {:object, Map.from_pairs([{"in", {:text, one.place}}, {"path", {:text, CutText.within(WrittenPlace.shown(one.path, names), 200)}}])}
+
+      known
+    end)
+    let name: {String, Json.Value} = {"error", {:text, problem.error}}
+
+    {:object, Map.from_pairs(if (fields == []), do: [name], else: [name, {"fields", {:array, fields}}])}
+  end
+end

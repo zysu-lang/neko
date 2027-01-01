@@ -1,0 +1,95 @@
+from neko import { Inside }
+from std.form import { Form }
+from neko.streams import { Later }
+from neko.watching import { Passed }
+
+# The connection gives the body only once. This keeps it for a middleware, the route, or a second run of the route.
+mod KeptBody do
+  # `compress` is nil when the route says nothing. `later` and `form` have one item at most, in a list to keep this
+  # record small on the stack.
+  pub struct Kept(source) do
+    source: source
+    body: Result(Binary, Int)? = nil
+    form: [SentForm.Read] = []
+    compress: Bool? = nil
+    later: [Later] = []
+    route: String = "",
+      quiet_ms: Int? = nil,
+      passed: [Passed] = []
+  end
+
+  pub fn of(source: s) :: Kept(s), do: %Kept{source: source}
+
+  # Empty for a form that was already read: its files are on disk.
+  pub fn read(kept: Kept(s), limit: Int) :: {Result(Binary, Int), Kept(s)} when s: BodySource do
+    case kept.body do
+      nil when List.length(kept.form) > 0 ->
+        {{:ok, Binary.new(0)}, kept}
+
+      nil ->
+        let {body, left} = BodySource.read(kept.source, limit)
+
+        {body, %Kept{kept | source: left, body: body}}
+
+      body -> {body, kept}
+    end
+  end
+
+  pub fn form(
+    kept: Kept(s),
+    form: SentForm,
+    headers: [{String, String}]
+  ) :: {SentForm.Read, Kept(s)} when s: BodySource do
+    case kept.form do
+      [] ->
+        let {read, left} = arrived(kept, form, headers)
+
+        {read, %Kept{kept | source: left, form: [read]}}
+
+      [read | _] -> {read, kept}
+    end
+  end
+
+  fn arrived(kept: Kept(s), form: SentForm, headers: [{String, String}]) :: {SentForm.Read, s} when s: BodySource do
+    case kept.body do
+      nil ->
+        SentForm.read(form, headers, kept.source)
+
+      {:ok, bytes} ->
+        let {read, _} = SentForm.read(form, headers, bytes)
+
+        {read, kept.source}
+
+      {:error, status} -> {{:error, Inside.refused_body(status)}, kept.source}
+    end
+  end
+
+  # Deletes the files that nobody kept. Done by the connection process, so it runs even if the route died.
+  pub fn dropped(kept: Kept(s)) :: :ok do
+    case kept.form do
+      [{:ok, fields} | _] -> Form.drop(fields)
+      _ -> :ok
+    end
+  end
+
+  # A middleware may join the answers of two routes, so `false` wins.
+  pub fn compressing(kept: Kept(s), said: Bool?) :: Kept(s) do
+    if (said == nil or kept.compress == false), do: kept, else: %Kept{kept | compress: said}
+  end
+end
+
+impl BodySource, for: KeptBody.Kept(s) when s: BodySource do
+  pub fn read(source, limit), do: KeptBody.read(source, limit)
+
+  pub fn form(source, content_type, limits, place) do
+    let {read, left} = BodySource.form(source.source, content_type, limits, place)
+
+    {read, %KeptBody.Kept{source | source: left}}
+  end
+
+  pub fn give_up(source, response) do
+    KeptBody.dropped(source)
+    Later.dropped(source.later)
+    BodySource.give_up(source.source, response)
+  end
+end

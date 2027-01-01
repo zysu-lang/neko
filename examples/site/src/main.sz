@@ -1,0 +1,42 @@
+from neko import { Neko }
+from std.os import { Process }
+
+# A small site: a page, its style from public/, and a form. Only this machine can open it, unless ADDRESS says
+# otherwise.
+@Neko.app(title: "Site", routers: [Main], folders: [{"/assets", "public"}], docs: false)
+mod Main do
+  @Neko.get("/")
+  pub fn home(@Neko.query name: String = "") :: Page do
+    let hello = if (name == ""), do: "Who are you?", else: "Hello, #{escaped(name)}!"
+    let form = "<form><input name=\"name\" aria-label=\"Your name\"><button>Say hello</button></form>"
+    let start = "<!doctype html><link rel=\"stylesheet\" href=\"/assets/site.css\">"
+
+    %Page{html: "#{start}<h1>#{hello}</h1>#{form}"}
+  end
+
+  # Without this, text from a stranger could be a script.
+  fn escaped(text: String) :: String do
+    let signs = [{"&", "&amp;"}, {"<", "&lt;"}, {">", "&gt;"}, {"\"", "&quot;"}, {"'", "&#39;"}]
+
+    List.reduce(signs, text, fn one, done ->
+      let {sign, written} = one
+
+      String.replace(done, sign, written)
+    end)
+  end
+
+  pub fn main(args: [String]) :: :ok do
+    let port = case Process.env("PORT") do
+      nil -> 8080
+      text -> String.to_int(text)
+    end
+
+    # A container needs ADDRESS=0.0.0.0 to be reached from outside.
+    let address = case Process.env("ADDRESS") do
+      nil -> "127.0.0.1"
+      text -> text
+    end
+
+    if (port == nil), do: print("PORT is not a number"), else: Neko.run(Main, address: address, port: port)
+  end
+end
